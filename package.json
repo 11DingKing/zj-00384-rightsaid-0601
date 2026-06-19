@@ -1,0 +1,20 @@
+{
+  "name": "domestic-worker-rights-ticket-system",
+  "version": "1.0.0",
+  "description": "家政人员权益保障工单后端系统",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/app.js",
+    "dev": "node src/app.js",
+    "init-db": "node src/database/init.js"
+  },
+  "keywords": ["domestic-worker", "rights-protection", "ticket-system"],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "express": "^4.18.2",
+    "better-sqlite3": "^9.4.3",
+    "cors": "^2.8.5",
+    "body-parser": "^1.20.2"
+  }
+}

@@ -1,0 +1,492 @@
+const {
+  getDb,
+  TICKET_TYPES,
+  TICKET_STATUSES,
+  TICKET_STATUS_LABELS,
+  TICKET_TYPE_LABELS,
+  SPECIALTY_MAP,
+  SPECIALIST_LEVELS,
+  generateTicketNo,
+  nowDateTime,
+  canTransitionStatus,
+} = require("./constants");
+
+class TicketDAO {
+  constructor() {
+    this.db = getDb();
+  }
+
+  createTicket(data) {
+    const {
+      worker_id,
+      type,
+      title,
+      description,
+      client_name,
+      client_phone,
+      client_company,
+    } = data;
+    const ticket_no = generateTicketNo();
+    const stmt = this.db.prepare(`
+      INSERT INTO tickets (ticket_no, worker_id, type, title, description, status, client_name, client_phone, client_company)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const info = stmt.run(
+      ticket_no,
+      worker_id,
+      type,
+      title,
+      description,
+      TICKET_STATUSES.PENDING,
+      client_name || null,
+      client_phone || null,
+      client_company || null,
+    );
+    const ticketId = info.lastInsertRowid;
+    const worker = this.db
+      .prepare("SELECT name FROM domestic_workers WHERE id = ?")
+      .get(worker_id);
+    this.addLog(
+      ticketId,
+      "create",
+      null,
+      TICKET_STATUSES.PENDING,
+      "worker",
+      worker_id,
+      worker ? worker.name : "家政人员",
+      "提交诉求工单",
+    );
+    return this.getTicketById(ticketId);
+  }
+
+  getTicketById(id) {
+    const ticket = this.db
+      .prepare(
+        `
+      SELECT t.*,
+        dw.name as worker_name, dw.phone as worker_phone, dw.id_card as worker_id_card,
+        s.name as specialist_name, s.employee_id as specialist_emp_id, s.phone as specialist_phone, s.level as specialist_level,
+        es.name as escalated_to_name
+      FROM tickets t
+      LEFT JOIN domestic_workers dw ON t.worker_id = dw.id
+      LEFT JOIN specialists s ON t.specialist_id = s.id
+      LEFT JOIN specialists es ON t.escalated_to = es.id
+      WHERE t.id = ?
+    `,
+      )
+      .get(id);
+    if (!ticket) return null;
+    ticket.type_label = TICKET_TYPE_LABELS[ticket.type] || ticket.type;
+    ticket.status_label = TICKET_STATUS_LABELS[ticket.status] || ticket.status;
+    return ticket;
+  }
+
+  getTicketByNo(ticket_no) {
+    const t = this.db
+      .prepare("SELECT id FROM tickets WHERE ticket_no = ?")
+      .get(ticket_no);
+    return t ? this.getTicketById(t.id) : null;
+  }
+
+  listTickets(filter = {}) {
+    const where = [];
+    const params = [];
+    if (filter.status) {
+      where.push("t.status = ?");
+      params.push(filter.status);
+    }
+    if (filter.type) {
+      where.push("t.type = ?");
+      params.push(filter.type);
+    }
+    if (filter.worker_id) {
+      where.push("t.worker_id = ?");
+      params.push(filter.worker_id);
+    }
+    if (filter.specialist_id) {
+      where.push("(t.specialist_id = ? OR t.escalated_to = ?)");
+      params.push(filter.specialist_id, filter.specialist_id);
+    }
+    if (filter.keyword) {
+      where.push(
+        "(t.title LIKE ? OR t.ticket_no LIKE ? OR t.description LIKE ? OR dw.name LIKE ?)",
+      );
+      const k = `%${filter.keyword}%`;
+      params.push(k, k, k, k);
+    }
+    const whereSql = where.length ? "WHERE " + where.join(" AND ") : "";
+    const orderSql =
+      filter.order === "status"
+        ? "ORDER BY t.created_at DESC, t.status"
+        : "ORDER BY t.created_at DESC";
+    const limit = filter.limit ? `LIMIT ${parseInt(filter.limit)}` : "";
+    const offset = filter.offset ? `OFFSET ${parseInt(filter.offset)}` : "";
+    const sql = `
+      SELECT t.id, t.ticket_no, t.worker_id, t.type, t.title, t.status, t.specialist_id,
+        t.created_at, t.accepted_at, t.closed_at, t.escalated_at, t.mediated_at,
+        dw.name as worker_name,
+        s.name as specialist_name,
+        t.client_name
+      FROM tickets t
+      LEFT JOIN domestic_workers dw ON t.worker_id = dw.id
+      LEFT JOIN specialists s ON t.specialist_id = s.id
+      ${whereSql}
+      ${orderSql}
+      ${limit} ${offset}
+    `;
+    const rows = this.db.prepare(sql).all(...params);
+    rows.forEach((r) => {
+      r.type_label = TICKET_TYPE_LABELS[r.type] || r.type;
+      r.status_label = TICKET_STATUS_LABELS[r.status] || r.status;
+    });
+    return rows;
+  }
+
+  countTickets(filter = {}) {
+    const where = [];
+    const params = [];
+    if (filter.status) {
+      where.push("status = ?");
+      params.push(filter.status);
+    }
+    if (filter.type) {
+      where.push("type = ?");
+      params.push(filter.type);
+    }
+    if (filter.worker_id) {
+      where.push("worker_id = ?");
+      params.push(filter.worker_id);
+    }
+    if (filter.specialist_id) {
+      where.push("(specialist_id = ? OR escalated_to = ?)");
+      params.push(filter.specialist_id, filter.specialist_id);
+    }
+    const whereSql = where.length ? "WHERE " + where.join(" AND ") : "";
+    return this.db
+      .prepare(`SELECT COUNT(*) as c FROM tickets ${whereSql}`)
+      .get(...params).c;
+  }
+
+  autoAssignSpecialist(ticket_id, type) {
+    const specialties = SPECIALTY_MAP[type] || [type];
+    const placeholders = specialties.map(() => "?").join(",");
+    const specialist = this.db
+      .prepare(
+        `
+      SELECT s.*,
+        (SELECT COUNT(*) FROM tickets t WHERE t.specialist_id = s.id AND t.status NOT IN ('closed')) as open_count
+      FROM specialists s
+      WHERE s.specialty IN (${placeholders}) AND s.level != ?
+      ORDER BY open_count ASC, s.level DESC
+      LIMIT 1
+    `,
+      )
+      .get(...specialties, SPECIALIST_LEVELS.DIRECTOR);
+    if (!specialist) return null;
+    return this.assignSpecialist(ticket_id, specialist.id, "system");
+  }
+
+  assignSpecialist(
+    ticket_id,
+    specialist_id,
+    operator = "system",
+    operator_name = null,
+  ) {
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    const specialist = this.db
+      .prepare("SELECT * FROM specialists WHERE id = ?")
+      .get(specialist_id);
+    if (!specialist) throw new Error("专员不存在");
+    const prevStatus = ticket.status;
+    const newStatus = TICKET_STATUSES.MEDIATING;
+    const info = this.db
+      .prepare(
+        `
+      UPDATE tickets SET specialist_id = ?, status = ?, accepted_at = ?, updated_at = ? WHERE id = ?
+    `,
+      )
+      .run(specialist_id, newStatus, nowDateTime(), nowDateTime(), ticket_id);
+    this.addLog(
+      ticket_id,
+      "accept",
+      prevStatus,
+      newStatus,
+      operator,
+      ticket.worker_id,
+      operator_name ||
+        (operator === "system" ? "系统分派" : ticket.worker_name),
+      `分派至${specialist.name}（${TICKET_TYPE_LABELS[ticket.type]}专员）受理`,
+    );
+    return this.getTicketById(ticket_id);
+  }
+
+  transitionStatus(
+    ticket_id,
+    new_status,
+    operator_type,
+    operator_id,
+    operator_name,
+    remark = "",
+  ) {
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    if (!canTransitionStatus(ticket.status, new_status)) {
+      throw new Error(
+        `不允许从「${TICKET_STATUS_LABELS[ticket.status]}」流转到「${TICKET_STATUS_LABELS[new_status]}」`,
+      );
+    }
+    const updates = { status: new_status, updated_at: nowDateTime() };
+    const tsField =
+      new_status === TICKET_STATUSES.MEDIATED
+        ? "mediated_at"
+        : new_status === TICKET_STATUSES.ESCALATED
+          ? "escalated_at"
+          : new_status === TICKET_STATUSES.CLOSED
+            ? "closed_at"
+            : null;
+    if (tsField) updates[tsField] = nowDateTime();
+    const sets = Object.keys(updates)
+      .map((k) => `${k} = ?`)
+      .join(", ");
+    const values = Object.values(updates);
+    values.push(ticket_id);
+    this.db.prepare(`UPDATE tickets SET ${sets} WHERE id = ?`).run(...values);
+    this.addLog(
+      ticket_id,
+      "status_change",
+      ticket.status,
+      new_status,
+      operator_type,
+      operator_id,
+      operator_name,
+      remark,
+    );
+    return this.getTicketById(ticket_id);
+  }
+
+  mediateTicket(ticket_id, data) {
+    const { mediation_result, mediation_summary, operator_id, operator_name } =
+      data;
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    if (
+      ![TICKET_STATUSES.MEDIATING, TICKET_STATUSES.ESCALATED].includes(
+        ticket.status,
+      )
+    ) {
+      throw new Error("当前状态不允许调解");
+    }
+    this.db
+      .prepare(
+        `
+      UPDATE tickets SET mediation_result = ?, mediation_summary = ?, status = ?, mediated_at = ?, updated_at = ? WHERE id = ?
+    `,
+      )
+      .run(
+        mediation_result,
+        mediation_summary,
+        TICKET_STATUSES.MEDIATED,
+        nowDateTime(),
+        nowDateTime(),
+        ticket_id,
+      );
+    this.addLog(
+      ticket_id,
+      "mediate",
+      ticket.status,
+      TICKET_STATUSES.MEDIATED,
+      "specialist",
+      operator_id,
+      operator_name,
+      mediation_summary || "完成调解",
+    );
+    return this.getTicketById(ticket_id);
+  }
+
+  escalateTicket(ticket_id, data) {
+    const {
+      escalated_to,
+      escalated_reason,
+      policy_reference,
+      operator_id,
+      operator_name,
+    } = data;
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    if (ticket.status !== TICKET_STATUSES.MEDIATING) {
+      throw new Error("当前状态不允许升级");
+    }
+    const target =
+      escalated_to ||
+      this.db
+        .prepare("SELECT id FROM specialists WHERE level = 'director' LIMIT 1")
+        .get()?.id;
+    if (!target) throw new Error("未找到上级专员");
+    this.db
+      .prepare(
+        `
+      UPDATE tickets SET status = ?, escalated_to = ?, escalated_reason = ?, policy_reference = ?, escalated_at = ?, updated_at = ? WHERE id = ?
+    `,
+      )
+      .run(
+        TICKET_STATUSES.ESCALATED,
+        target,
+        escalated_reason,
+        policy_reference || null,
+        nowDateTime(),
+        nowDateTime(),
+        ticket_id,
+      );
+    this.addLog(
+      ticket_id,
+      "escalate",
+      ticket.status,
+      TICKET_STATUSES.ESCALATED,
+      "specialist",
+      operator_id,
+      operator_name,
+      `升级处理：${escalated_reason || ""}` +
+        (policy_reference ? `，对接政策：${policy_reference}` : ""),
+    );
+    return this.getTicketById(ticket_id);
+  }
+
+  closeTicket(ticket_id, data) {
+    const { final_result, operator_id, operator_name } = data;
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    if (ticket.status === TICKET_STATUSES.CLOSED) throw new Error("工单已办结");
+    const prevStatus = ticket.status;
+    this.db
+      .prepare(
+        `
+      UPDATE tickets SET status = ?, final_result = ?, closed_at = ?, updated_at = ? WHERE id = ?
+    `,
+      )
+      .run(
+        TICKET_STATUSES.CLOSED,
+        final_result || null,
+        nowDateTime(),
+        nowDateTime(),
+        ticket_id,
+      );
+    this.addLog(
+      ticket_id,
+      "close",
+      prevStatus,
+      TICKET_STATUSES.CLOSED,
+      "specialist",
+      operator_id,
+      operator_name,
+      final_result || "工单办结",
+    );
+    return this.getTicketById(ticket_id);
+  }
+
+  reopenTicket(ticket_id, operator_id, operator_name, reason = "") {
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    if (ticket.status !== TICKET_STATUSES.CLOSED)
+      throw new Error("仅已办结工单可重新启动");
+    this.db
+      .prepare(
+        `
+      UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?
+    `,
+      )
+      .run(TICKET_STATUSES.MEDIATING, nowDateTime(), ticket_id);
+    this.addLog(
+      ticket_id,
+      "reopen",
+      TICKET_STATUSES.CLOSED,
+      TICKET_STATUSES.MEDIATING,
+      "specialist",
+      operator_id,
+      operator_name,
+      reason || "重新启动工单",
+    );
+    return this.getTicketById(ticket_id);
+  }
+
+  addCommunication(ticket_id, data) {
+    const {
+      communicator_type,
+      communicator_name,
+      communicator_role,
+      content,
+      communication_type = "text",
+    } = data;
+    const stmt = this.db.prepare(`
+      INSERT INTO communications (ticket_id, communicator_type, communicator_name, communicator_role, content, communication_type)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const info = stmt.run(
+      ticket_id,
+      communicator_type,
+      communicator_name,
+      communicator_role || null,
+      content,
+      communication_type,
+    );
+    return this.db
+      .prepare("SELECT * FROM communications WHERE id = ?")
+      .get(info.lastInsertRowid);
+  }
+
+  listCommunications(ticket_id) {
+    return this.db
+      .prepare(
+        `
+      SELECT * FROM communications WHERE ticket_id = ? ORDER BY created_at ASC
+    `,
+      )
+      .all(ticket_id);
+  }
+
+  addLog(
+    ticket_id,
+    action,
+    previous_status,
+    new_status,
+    operator_type,
+    operator_id,
+    operator_name,
+    remark = "",
+  ) {
+    const stmt = this.db.prepare(`
+      INSERT INTO ticket_logs (ticket_id, action, previous_status, new_status, operator_type, operator_id, operator_name, remark)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      ticket_id,
+      action,
+      previous_status,
+      new_status,
+      operator_type,
+      operator_id || null,
+      operator_name,
+      remark,
+    );
+  }
+
+  listLogs(ticket_id) {
+    const rows = this.db
+      .prepare(
+        `
+      SELECT * FROM ticket_logs WHERE ticket_id = ? ORDER BY created_at ASC
+    `,
+      )
+      .all(ticket_id);
+    rows.forEach((r) => {
+      if (r.previous_status)
+        r.previous_status_label =
+          TICKET_STATUS_LABELS[r.previous_status] || r.previous_status;
+      if (r.new_status)
+        r.new_status_label = TICKET_STATUS_LABELS[r.new_status] || r.new_status;
+    });
+    return rows;
+  }
+}
+
+module.exports = TicketDAO;
