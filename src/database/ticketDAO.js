@@ -4,6 +4,8 @@ const {
   TICKET_STATUSES,
   TICKET_STATUS_LABELS,
   TICKET_TYPE_LABELS,
+  MEDIATION_RESULTS,
+  MEDIATION_RESULT_LABELS,
   SPECIALTY_MAP,
   SPECIALIST_LEVELS,
   generateTicketNo,
@@ -231,6 +233,11 @@ class TicketDAO {
   ) {
     const ticket = this.getTicketById(ticket_id);
     if (!ticket) throw new Error("工单不存在");
+    if (new_status === TICKET_STATUSES.CLOSED) {
+      throw new Error(
+        "办结请使用专用接口（POST /:id/close），需沉淀处理结论后办结",
+      );
+    }
     if (!canTransitionStatus(ticket.status, new_status)) {
       throw new Error(
         `不允许从「${TICKET_STATUS_LABELS[ticket.status]}」流转到「${TICKET_STATUS_LABELS[new_status]}」`,
@@ -277,6 +284,15 @@ class TicketDAO {
     ) {
       throw new Error("当前状态不允许调解");
     }
+    if (!mediation_result) {
+      throw new Error("调解结论（mediation_result）不能为空");
+    }
+    if (!Object.values(MEDIATION_RESULTS).includes(mediation_result)) {
+      throw new Error("无效的调解结论类型");
+    }
+    if (!mediation_summary || !String(mediation_summary).trim()) {
+      throw new Error("调解说明（mediation_summary）不能为空");
+    }
     this.db
       .prepare(
         `
@@ -299,7 +315,7 @@ class TicketDAO {
       "specialist",
       operator_id,
       operator_name,
-      mediation_summary || "完成调解",
+      `调解结论：${MEDIATION_RESULT_LABELS[mediation_result] || mediation_result}；${mediation_summary}`,
     );
     return this.getTicketById(ticket_id);
   }
@@ -357,6 +373,20 @@ class TicketDAO {
     const ticket = this.getTicketById(ticket_id);
     if (!ticket) throw new Error("工单不存在");
     if (ticket.status === TICKET_STATUSES.CLOSED) throw new Error("工单已办结");
+    if (
+      [TICKET_STATUSES.MEDIATING, TICKET_STATUSES.ESCALATED].includes(
+        ticket.status,
+      )
+    ) {
+      if (!ticket.mediation_result || !ticket.mediation_summary) {
+        throw new Error(
+          "调解中或升级中的工单需先沉淀调解结论（调解结果与调解说明）后方可办结",
+        );
+      }
+    }
+    if (!final_result || !String(final_result).trim()) {
+      throw new Error("办结必须填写处理结论（final_result）");
+    }
     const prevStatus = ticket.status;
     this.db
       .prepare(
@@ -366,7 +396,7 @@ class TicketDAO {
       )
       .run(
         TICKET_STATUSES.CLOSED,
-        final_result || null,
+        final_result,
         nowDateTime(),
         nowDateTime(),
         ticket_id,

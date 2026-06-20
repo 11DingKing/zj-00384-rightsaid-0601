@@ -72,6 +72,14 @@ router.get("/tickets/mediation-success", (req, res) => {
   }
 });
 
+router.get("/tickets/completion", (req, res) => {
+  try {
+    success(res, statsDAO.getCompletionStatistics());
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
 router.get("/tickets/timeline", (req, res) => {
   try {
     const days = parseInt(req.query.days) || 30;
@@ -102,6 +110,7 @@ router.get("/summary", (req, res) => {
     const byType = statsDAO.getTicketCountsByType();
     const avgTime = statsDAO.getAverageResolutionTime();
     const mediationStats = statsDAO.getMediationSuccessRate();
+    const completion = statsDAO.getCompletionStatistics();
     const coverage = statsDAO.getPolicyCoverage();
 
     success(res, {
@@ -124,6 +133,18 @@ router.get("/summary", (req, res) => {
         success_rate: mediationStats.overall_rate,
         success_rate_display: mediationStats.overall_rate_display,
         by_type: mediationStats.by_type_label,
+      },
+      completion: {
+        total_closed: completion.total_closed,
+        closed_with_mediation_result: completion.closed_with_mediation_result,
+        closed_with_mediation_summary: completion.closed_with_mediation_summary,
+        closed_with_final_result: completion.closed_with_final_result,
+        closed_with_full_conclusion: completion.closed_with_full_conclusion,
+        closed_without_full_conclusion:
+          completion.closed_without_full_conclusion,
+        conclusion_rate: completion.conclusion_rate,
+        conclusion_rate_display: completion.conclusion_rate_display,
+        by_mediation_result: completion.by_mediation_result_label,
       },
       policy: {
         total_workers: coverage.total_workers,

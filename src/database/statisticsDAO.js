@@ -4,6 +4,8 @@ const {
   TICKET_STATUSES,
   TICKET_TYPE_LABELS,
   TICKET_STATUS_LABELS,
+  MEDIATION_RESULTS,
+  MEDIATION_RESULT_LABELS,
 } = require("./constants");
 
 class StatisticsDAO {
@@ -219,6 +221,75 @@ class StatisticsDAO {
           : "0%",
       by_type,
       by_type_label,
+    };
+  }
+
+  getCompletionStatistics() {
+    const row = this.db
+      .prepare(
+        `
+      SELECT
+        COUNT(*) as total_closed,
+        SUM(CASE WHEN mediation_result IS NOT NULL THEN 1 ELSE 0 END) as with_mediation_result,
+        SUM(CASE WHEN mediation_summary IS NOT NULL AND mediation_summary != '' THEN 1 ELSE 0 END) as with_mediation_summary,
+        SUM(CASE WHEN final_result IS NOT NULL AND final_result != '' THEN 1 ELSE 0 END) as with_final_result,
+        SUM(
+          CASE WHEN mediation_result IS NOT NULL
+                AND mediation_summary IS NOT NULL AND mediation_summary != ''
+                AND final_result IS NOT NULL AND final_result != ''
+            THEN 1 ELSE 0 END
+        ) as with_full_conclusion
+      FROM tickets
+      WHERE status = 'closed'
+    `,
+      )
+      .get();
+
+    const byResultRows = this.db
+      .prepare(
+        `
+      SELECT
+        COALESCE(mediation_result, 'unset') as mediation_result,
+        COUNT(*) as count
+      FROM tickets
+      WHERE status = 'closed'
+      GROUP BY mediation_result
+    `,
+      )
+      .all();
+
+    const by_mediation_result = {};
+    const by_mediation_result_label = {};
+    Object.values(MEDIATION_RESULTS).forEach((r) => {
+      const found = byResultRows.find((x) => x.mediation_result === r);
+      by_mediation_result[r] = found ? found.count : 0;
+      by_mediation_result_label[MEDIATION_RESULT_LABELS[r] || r] = found
+        ? found.count
+        : 0;
+    });
+    const unset = byResultRows.find((x) => x.mediation_result === "unset");
+    by_mediation_result.unset = unset ? unset.count : 0;
+    by_mediation_result_label["未沉淀调解结论"] = unset ? unset.count : 0;
+
+    const totalClosed = row.total_closed || 0;
+    const withFull = row.with_full_conclusion || 0;
+    return {
+      total_closed: totalClosed,
+      closed_with_mediation_result: row.with_mediation_result || 0,
+      closed_with_mediation_summary: row.with_mediation_summary || 0,
+      closed_with_final_result: row.with_final_result || 0,
+      closed_with_full_conclusion: withFull,
+      closed_without_full_conclusion: Math.max(0, totalClosed - withFull),
+      conclusion_rate:
+        totalClosed > 0
+          ? parseFloat(((withFull / totalClosed) * 100).toFixed(2))
+          : 0,
+      conclusion_rate_display:
+        totalClosed > 0
+          ? `${((withFull / totalClosed) * 100).toFixed(1)}%`
+          : "0%",
+      by_mediation_result,
+      by_mediation_result_label,
     };
   }
 
@@ -438,6 +509,7 @@ class StatisticsDAO {
       ticket_counts_by_status: this.getTicketCountsByStatus(),
       average_resolution_time: this.getAverageResolutionTime(),
       mediation_success_rate: this.getMediationSuccessRate(),
+      completion_statistics: this.getCompletionStatistics(),
       policy_coverage: this.getPolicyCoverage(),
       specialist_workloads: this.getSpecialistWorkloads(),
     };

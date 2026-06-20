@@ -1,9 +1,12 @@
 const {
   getDb,
   CLAIM_STATUSES,
+  ELIGIBILITY_STATUSES,
+  ELIGIBILITY_STATUS_LABELS,
   SPECIALIST_LEVELS,
   generateClaimNo,
   nowDateTime,
+  checkDocumentsComplete,
 } = require("./constants");
 
 class WelfareDAO {
@@ -184,9 +187,51 @@ class WelfareDAO {
       .all();
   }
 
+  getWorkerProtectionArchive(worker_id) {
+    const worker = this.db
+      .prepare("SELECT * FROM domestic_workers WHERE id = ?")
+      .get(worker_id);
+    if (!worker) return null;
+    const registered = this.listWorkerPolicies({ worker_id }).map((r) => ({
+      ...r,
+      eligibility_status_label:
+        ELIGIBILITY_STATUS_LABELS[r.eligibility_status] || r.eligibility_status,
+    }));
+    const claims = this.listClaims({ worker_id });
+    return {
+      worker: {
+        id: worker.id,
+        name: worker.name,
+        id_card: worker.id_card,
+        phone: worker.phone,
+        work_type: worker.work_type,
+        status: worker.status,
+        register_date: worker.register_date,
+      },
+      registered_policy_count: registered.length,
+      registered_policies: registered,
+      claim_count: claims.length,
+      claims,
+    };
+  }
+
   createClaim(data) {
     const { worker_id, policy_id, worker_policy_id, submitted_documents } =
       data;
+    const check = this.checkClaimEligibility(
+      worker_id,
+      policy_id,
+      submitted_documents,
+    );
+    if (!check.passed) {
+      const err = new Error(
+        check.reasons.join("；") || "申领资格或材料校验未通过",
+      );
+      err.eligibility = check;
+      throw err;
+    }
+    const wpId =
+      worker_policy_id || (check.worker_policy && check.worker_policy.id);
     const claim_no = generateClaimNo();
     const stmt = this.db.prepare(`
       INSERT INTO policy_claims (claim_no, worker_id, policy_id, worker_policy_id, application_date, status, submitted_documents)
@@ -196,7 +241,7 @@ class WelfareDAO {
       claim_no,
       worker_id,
       policy_id,
-      worker_policy_id,
+      wpId,
       nowDateTime().substring(0, 10),
       CLAIM_STATUSES.PENDING,
       submitted_documents || null,
@@ -204,22 +249,147 @@ class WelfareDAO {
     return this.getClaim(info.lastInsertRowid);
   }
 
+  checkClaimEligibility(worker_id, policy_id, submitted_documents) {
+    const result = {
+      worker_id,
+      policy_id,
+      worker: null,
+      policy: null,
+      worker_policy: null,
+      qualification: {
+        worker_exists: false,
+        worker_active: false,
+        registered: false,
+        eligible: false,
+        passed: false,
+      },
+      materials: { required: [], submitted: [], missing: [], complete: false },
+      passed: false,
+      reasons: [],
+    };
+
+    const worker = this.db
+      .prepare("SELECT id, name, status FROM domestic_workers WHERE id = ?")
+      .get(worker_id);
+    if (!worker) {
+      result.reasons.push("人员不存在，无法申领");
+      return result;
+    }
+    result.qualification.worker_exists = true;
+    result.worker = {
+      id: worker.id,
+      name: worker.name,
+      status: worker.status,
+      status_label: worker.status === "active" ? "在册" : worker.status,
+    };
+    if (worker.status !== "active") {
+      result.reasons.push(
+        `人员状态为「${worker.status}」非在册，不符合申领条件`,
+      );
+    } else {
+      result.qualification.worker_active = true;
+    }
+
+    const policy = this.db
+      .prepare(
+        "SELECT id, policy_code, policy_name, category, status, eligibility, required_documents FROM welfare_policies WHERE id = ?",
+      )
+      .get(policy_id);
+    if (!policy) {
+      result.reasons.push("政策不存在");
+      return result;
+    }
+    result.policy = {
+      id: policy.id,
+      policy_code: policy.policy_code,
+      policy_name: policy.policy_name,
+      category: policy.category,
+      status: policy.status,
+      eligibility: policy.eligibility,
+      required_documents: policy.required_documents,
+    };
+    if (policy.status !== "active") {
+      result.reasons.push("政策未启用，不可申领");
+    }
+
+    const wp = this.db
+      .prepare(
+        "SELECT id, eligibility_status, register_date FROM worker_policies WHERE worker_id = ? AND policy_id = ?",
+      )
+      .get(worker_id, policy_id);
+    if (!wp) {
+      result.reasons.push(
+        "人员未登记该政策，不可直接申领（需先办理人员保障档案登记）",
+      );
+    } else {
+      result.worker_policy = {
+        id: wp.id,
+        eligibility_status: wp.eligibility_status,
+        eligibility_status_label:
+          ELIGIBILITY_STATUS_LABELS[wp.eligibility_status] ||
+          wp.eligibility_status,
+        register_date: wp.register_date,
+      };
+      result.qualification.registered = true;
+      if (wp.eligibility_status === ELIGIBILITY_STATUSES.ELIGIBLE) {
+        result.qualification.eligible = true;
+      } else {
+        result.reasons.push(
+          `人员资格状态为「${ELIGIBILITY_STATUS_LABELS[wp.eligibility_status] || wp.eligibility_status}」，不符合申领条件`,
+        );
+      }
+    }
+
+    result.qualification.passed =
+      result.qualification.worker_active &&
+      result.qualification.registered &&
+      result.qualification.eligible &&
+      policy.status === "active";
+
+    const materials = checkDocumentsComplete(
+      policy.required_documents,
+      submitted_documents,
+    );
+    result.materials = materials;
+    if (!materials.complete) {
+      result.reasons.push(
+        `申领材料不齐全，缺少：${materials.missing.join("、") || "必填材料"}`,
+      );
+    }
+
+    result.passed = result.qualification.passed && materials.complete;
+    return result;
+  }
+
   getClaim(id) {
-    return this.db
+    const claim = this.db
       .prepare(
         `
       SELECT pc.*,
-        dw.name as worker_name, dw.id_card as worker_id_card, dw.phone as worker_phone, dw.address as worker_address,
+        dw.name as worker_name, dw.id_card as worker_id_card, dw.phone as worker_phone, dw.address as worker_address, dw.status as worker_status,
         p.policy_code, p.policy_name, p.category, p.benefit_amount as policy_benefit, p.benefit_period,
+        p.eligibility as policy_eligibility, p.required_documents as required_documents,
+        wp.eligibility_status as worker_policy_eligibility,
         s.name as reviewed_by_name
       FROM policy_claims pc
       LEFT JOIN domestic_workers dw ON pc.worker_id = dw.id
       LEFT JOIN welfare_policies p ON pc.policy_id = p.id
+      LEFT JOIN worker_policies wp ON pc.worker_policy_id = wp.id
       LEFT JOIN specialists s ON pc.reviewed_by = s.id
       WHERE pc.id = ?
     `,
       )
       .get(id);
+    if (!claim) return null;
+    claim.materials_check = checkDocumentsComplete(
+      claim.required_documents,
+      claim.submitted_documents,
+    );
+    claim.worker_policy_eligibility_label =
+      ELIGIBILITY_STATUS_LABELS[claim.worker_policy_eligibility] ||
+      claim.worker_policy_eligibility ||
+      null;
+    return claim;
   }
 
   getClaimByNo(claim_no) {

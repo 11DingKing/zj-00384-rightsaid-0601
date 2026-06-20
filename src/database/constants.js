@@ -59,12 +59,31 @@ const MEDIATION_RESULTS = {
   DISAGREED: "disagreed",
 };
 
+const MEDIATION_RESULT_LABELS = {
+  [MEDIATION_RESULTS.AGREED]: "调解成功",
+  [MEDIATION_RESULTS.PARTIALLY_AGREED]: "部分调解成功",
+  [MEDIATION_RESULTS.INSURANCE_CLAIMED]: "保险理赔办结",
+  [MEDIATION_RESULTS.DISAGREED]: "调解未成",
+};
+
 const CLAIM_STATUSES = {
   PENDING: "pending",
   REVIEWING: "reviewing",
   APPROVED: "approved",
   REJECTED: "rejected",
   PAID: "paid",
+};
+
+const ELIGIBILITY_STATUSES = {
+  ELIGIBLE: "eligible",
+  INELIGIBLE: "ineligible",
+  PENDING_REVIEW: "pending_review",
+};
+
+const ELIGIBILITY_STATUS_LABELS = {
+  [ELIGIBILITY_STATUSES.ELIGIBLE]: "符合条件",
+  [ELIGIBILITY_STATUSES.INELIGIBLE]: "不符合条件",
+  [ELIGIBILITY_STATUSES.PENDING_REVIEW]: "资格待核",
 };
 
 const SPECIALIST_LEVELS = {
@@ -105,6 +124,24 @@ function canTransitionStatus(from, to) {
   return allowed ? allowed.includes(to) : false;
 }
 
+function parseDocumentList(text) {
+  if (!text) return [];
+  return String(text)
+    .split(/[、,，;；\n\r]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function checkDocumentsComplete(requiredText, submittedText) {
+  const required = parseDocumentList(requiredText);
+  const submitted = parseDocumentList(submittedText);
+  const missing = required.filter(
+    (r) => !submitted.some((s) => s === r || s.includes(r) || r.includes(s)),
+  );
+  const complete = required.length === 0 ? true : missing.length === 0;
+  return { required, submitted, missing, complete };
+}
+
 module.exports = {
   TICKET_TYPES,
   TICKET_TYPE_LABELS,
@@ -112,12 +149,17 @@ module.exports = {
   TICKET_STATUS_LABELS,
   TICKET_STATUS_FLOW,
   MEDIATION_RESULTS,
+  MEDIATION_RESULT_LABELS,
   CLAIM_STATUSES,
+  ELIGIBILITY_STATUSES,
+  ELIGIBILITY_STATUS_LABELS,
   SPECIALIST_LEVELS,
   SPECIALTY_MAP,
   generateTicketNo,
   generateClaimNo,
   nowDateTime,
   canTransitionStatus,
+  parseDocumentList,
+  checkDocumentsComplete,
   getDb,
 };

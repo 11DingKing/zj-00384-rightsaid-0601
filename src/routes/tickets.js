@@ -5,6 +5,8 @@ const {
   TICKET_STATUSES,
   TICKET_TYPE_LABELS,
   TICKET_STATUS_LABELS,
+  MEDIATION_RESULTS,
+  MEDIATION_RESULT_LABELS,
   canTransitionStatus,
 } = require("../database/constants");
 
@@ -31,6 +33,11 @@ router.get("/meta", (req, res) => {
     })),
     type_labels: TICKET_TYPE_LABELS,
     status_labels: TICKET_STATUS_LABELS,
+    mediation_results: Object.values(MEDIATION_RESULTS).map((k) => ({
+      value: k,
+      label: MEDIATION_RESULT_LABELS[k],
+    })),
+    mediation_result_labels: MEDIATION_RESULT_LABELS,
   });
 });
 
@@ -173,7 +180,12 @@ router.post("/:id/mediate", (req, res) => {
   try {
     const { mediation_result, mediation_summary, operator_id, operator_name } =
       req.body;
-    if (!mediation_summary) return fail(res, "调解结果描述不能为空");
+    if (!mediation_result)
+      return fail(res, "调解结论（mediation_result）不能为空");
+    if (!Object.values(MEDIATION_RESULTS).includes(mediation_result))
+      return fail(res, "无效的调解结论类型");
+    if (!mediation_summary)
+      return fail(res, "调解说明（mediation_summary）不能为空");
     if (!operator_id || !operator_name) return fail(res, "操作人信息缺失");
     const ticket = ticketDAO.mediateTicket(req.params.id, {
       mediation_result,
@@ -181,7 +193,7 @@ router.post("/:id/mediate", (req, res) => {
       operator_id,
       operator_name,
     });
-    success(res, ticket, "调解完成，状态已更新");
+    success(res, ticket, "调解完成，结论已沉淀，状态已更新");
   } catch (e) {
     fail(res, e.message);
   }

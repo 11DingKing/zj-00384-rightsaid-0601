@@ -122,6 +122,22 @@ router.get("/workers/coverage", (req, res) => {
   }
 });
 
+router.get("/workers/:id/protection-archive", (req, res) => {
+  try {
+    const archive = welfareDAO.getWorkerProtectionArchive(req.params.id);
+    if (!archive) return fail(res, "家政人员不存在", 1, 404);
+    archive.registered_policies.forEach((r) => {
+      r.category_label = CATEGORY_LABELS[r.category] || r.category;
+    });
+    archive.claims.forEach((r) => {
+      r.category_label = CATEGORY_LABELS[r.category] || r.category;
+    });
+    success(res, archive);
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
 router.post("/worker-policies/register", (req, res) => {
   try {
     const { worker_id, policy_id, policy_ids, notes, notes_map } = req.body;
@@ -170,6 +186,21 @@ router.get("/claims", (req, res) => {
   }
 });
 
+router.get("/claims/eligibility", (req, res) => {
+  try {
+    const { worker_id, policy_id, submitted_documents } = req.query;
+    if (!worker_id || !policy_id) return fail(res, "家政人员ID和政策ID必填");
+    const check = welfareDAO.checkClaimEligibility(
+      worker_id,
+      policy_id,
+      submitted_documents,
+    );
+    success(res, check);
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
 router.get("/claims/:id", (req, res) => {
   try {
     const c = welfareDAO.getClaim(req.params.id);
@@ -197,22 +228,18 @@ router.post("/claims", (req, res) => {
     const { worker_id, policy_id, worker_policy_id, submitted_documents } =
       req.body;
     if (!worker_id || !policy_id) return fail(res, "家政人员ID和政策ID必填");
-    let wpId = worker_policy_id;
-    if (!wpId) {
-      const wp = welfareDAO.listWorkerPolicies({ worker_id, policy_id });
-      if (!wp.length) {
-        const reg = welfareDAO.registerWorkerPolicy(
-          worker_id,
-          policy_id,
-          "申领时自动登记",
-        );
-        wpId = reg.id;
-      } else wpId = wp[0].id;
+    const check = welfareDAO.checkClaimEligibility(
+      worker_id,
+      policy_id,
+      submitted_documents,
+    );
+    if (!check.passed) {
+      return fail(res, check.reasons.join("；") || "申领资格或材料校验未通过");
     }
     const c = welfareDAO.createClaim({
       worker_id,
       policy_id,
-      worker_policy_id: wpId,
+      worker_policy_id,
       submitted_documents,
     });
     success(res, c, "申领提交成功");
