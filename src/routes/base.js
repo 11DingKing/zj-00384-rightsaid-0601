@@ -1,10 +1,18 @@
 const express = require("express");
 const { WorkerDAO, SpecialistDAO } = require("../database/baseDAO");
+const TicketDAO = require("../database/ticketDAO");
+const MediationDAO = require("../database/mediationDAO");
+const FollowupDAO = require("../database/followupDAO");
+const WelfareDAO = require("../database/welfareDAO");
 const { TICKET_TYPE_LABELS } = require("../database/constants");
 
 const router = express.Router();
 const workerDAO = new WorkerDAO();
 const specialistDAO = new SpecialistDAO();
+const ticketDAO = new TicketDAO();
+const mediationDAO = new MediationDAO();
+const followupDAO = new FollowupDAO();
+const welfareDAO = new WelfareDAO();
 
 function success(res, data = null, message = "ok") {
   res.json({ code: 0, message, data });
@@ -33,6 +41,63 @@ router.get("/workers/:id", (req, res) => {
     const w = workerDAO.get(req.params.id);
     if (!w) return fail(res, "家政人员不存在", 1, 404);
     success(res, w);
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
+router.get("/workers/:id/full", (req, res) => {
+  try {
+    const workerId = req.params.id;
+    const w = workerDAO.get(workerId);
+    if (!w) return fail(res, "家政人员不存在", 1, 404);
+    const ticketHistory = ticketDAO.getWorkerTicketHistory(workerId);
+    const tickets = ticketDAO.listTickets({
+      worker_id: workerId,
+      order: "created_at",
+      limit: 100,
+    });
+    const ticketIds = tickets.map((t) => t.id);
+    let mediations = [];
+    if (ticketIds.length) {
+      mediations = mediationDAO
+        .listRecords({})
+        .filter((m) => ticketIds.includes(m.ticket_id))
+        .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+    }
+    const followups = followupDAO.listPlans({
+      worker_id: workerId,
+      order: "due_date",
+      limit: 50,
+    });
+    const claims = welfareDAO.listClaims({ worker_id: workerId });
+    const policies = welfareDAO.listWorkerPolicies(workerId);
+    success(res, {
+      profile: w,
+      ticket_history: ticketHistory,
+      tickets,
+      mediations,
+      followups,
+      claims,
+      policies,
+      summary: {
+        total_tickets: ticketHistory.total_tickets,
+        open_tickets: ticketHistory.open_count,
+        closed_tickets: ticketHistory.closed_count,
+        escalated_tickets: ticketHistory.escalated_count,
+        total_mediations: mediations.length,
+        active_followups: followups.filter(
+          (f) => f.status === "pending" || f.status === "in_progress",
+        ).length,
+        completed_followups: followups.filter((f) => f.status === "completed")
+          .length,
+        total_claims: claims.length,
+        approved_claims: claims.filter(
+          (c) => c.status === "approved" || c.status === "paid",
+        ).length,
+        total_involved_amount: ticketHistory.total_involved_amount,
+      },
+    });
   } catch (e) {
     fail(res, e.message);
   }

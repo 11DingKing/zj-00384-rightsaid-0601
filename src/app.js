@@ -19,13 +19,16 @@ if (!fs.existsSync(dbDir)) {
 const dbPath = path.join(dbDir, "rights_ticket_system.db");
 if (!fs.existsSync(dbPath)) {
   console.log("数据库文件不存在，正在初始化...");
-  require("./database/init");
+  const { initDatabase } = require("./database/init");
+  initDatabase();
 }
 
 const ticketsRouter = require("./routes/tickets");
 const welfareRouter = require("./routes/welfare");
 const statisticsRouter = require("./routes/statistics");
 const baseRouter = require("./routes/base");
+const mediationRouter = require("./routes/mediation");
+const followupRouter = require("./routes/followup");
 
 app.use((req, res, next) => {
   console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
@@ -58,6 +61,13 @@ app.get("/health", (req, res) => {
     const workers = db
       .prepare("SELECT COUNT(*) as c FROM domestic_workers")
       .get().c;
+    const mediationRecords = db
+      .prepare("SELECT COUNT(*) as c FROM mediation_records")
+      .get().c;
+    const followupPlans = db
+      .prepare("SELECT COUNT(*) as c FROM followup_plans")
+      .get().c;
+    const reminders = db.prepare("SELECT COUNT(*) as c FROM reminders").get().c;
     db.close();
     res.json({
       status: "healthy",
@@ -67,6 +77,9 @@ app.get("/health", (req, res) => {
         path: dbPath,
         workers_count: workers,
         tickets_count: tickets,
+        mediation_records_count: mediationRecords,
+        followup_plans_count: followupPlans,
+        reminders_count: reminders,
       },
     });
   } catch (e) {
@@ -77,6 +90,8 @@ app.get("/health", (req, res) => {
 app.use("/api/tickets", ticketsRouter);
 app.use("/api/welfare", welfareRouter);
 app.use("/api/statistics", statisticsRouter);
+app.use("/api/mediation", mediationRouter);
+app.use("/api/followup", followupRouter);
 app.use("/api", baseRouter);
 
 app.use((err, req, res, next) => {

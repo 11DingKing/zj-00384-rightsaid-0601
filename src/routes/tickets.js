@@ -7,6 +7,10 @@ const {
   TICKET_STATUS_LABELS,
   MEDIATION_RESULTS,
   MEDIATION_RESULT_LABELS,
+  PRIORITY_LEVELS,
+  PRIORITY_LABELS,
+  RISK_LEVELS,
+  RISK_LABELS,
   canTransitionStatus,
 } = require("../database/constants");
 
@@ -38,6 +42,16 @@ router.get("/meta", (req, res) => {
       label: MEDIATION_RESULT_LABELS[k],
     })),
     mediation_result_labels: MEDIATION_RESULT_LABELS,
+    priorities: Object.values(PRIORITY_LEVELS).map((k) => ({
+      value: k,
+      label: PRIORITY_LABELS[k],
+    })),
+    priority_labels: PRIORITY_LABELS,
+    risk_levels: Object.values(RISK_LEVELS).map((k) => ({
+      value: k,
+      label: RISK_LABELS[k],
+    })),
+    risk_labels: RISK_LABELS,
   });
 });
 
@@ -50,6 +64,8 @@ router.get("/", (req, res) => {
       type,
       worker_id,
       specialist_id,
+      priority,
+      risk_level,
       keyword,
       order,
     } = req.query;
@@ -59,6 +75,8 @@ router.get("/", (req, res) => {
       type,
       worker_id,
       specialist_id,
+      priority,
+      risk_level,
       keyword,
       order,
       limit: parseInt(page_size),
@@ -70,6 +88,8 @@ router.get("/", (req, res) => {
       type,
       worker_id,
       specialist_id,
+      priority,
+      risk_level,
       keyword,
     });
     success(res, {
@@ -79,6 +99,15 @@ router.get("/", (req, res) => {
       page_size: parseInt(page_size),
       total_pages: Math.ceil(total / parseInt(page_size)),
     });
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
+router.get("/worker/:worker_id/history", (req, res) => {
+  try {
+    const history = ticketDAO.getWorkerTicketHistory(req.params.worker_id);
+    success(res, history);
   } catch (e) {
     fail(res, e.message);
   }
@@ -118,12 +147,22 @@ router.post("/", (req, res) => {
       client_name,
       client_phone,
       client_company,
+      priority,
+      risk_level,
+      involved_amount,
+      tags,
     } = req.body;
     if (!worker_id || !type || !title || !description) {
       return fail(res, "家政人员ID、诉求类型、标题、描述不能为空");
     }
     if (!Object.values(TICKET_TYPES).includes(type)) {
       return fail(res, "不支持的诉求类型");
+    }
+    if (priority && !Object.values(PRIORITY_LEVELS).includes(priority)) {
+      return fail(res, "无效的优先级");
+    }
+    if (risk_level && !Object.values(RISK_LEVELS).includes(risk_level)) {
+      return fail(res, "无效的风险等级");
     }
     const ticket = ticketDAO.createTicket({
       worker_id,
@@ -133,8 +172,30 @@ router.post("/", (req, res) => {
       client_name,
       client_phone,
       client_company,
+      priority,
+      risk_level,
+      involved_amount: involved_amount
+        ? parseFloat(involved_amount)
+        : undefined,
+      tags,
     });
     success(res, ticket, "工单创建成功，待受理分派");
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
+router.put("/:id", (req, res) => {
+  try {
+    const { operator_id, operator_name, ...fields } = req.body;
+    if (!operator_id || !operator_name) return fail(res, "操作人信息缺失");
+    const ticket = ticketDAO.updateTicketFields(
+      req.params.id,
+      fields,
+      operator_id,
+      operator_name,
+    );
+    success(res, ticket, "工单已更新");
   } catch (e) {
     fail(res, e.message);
   }
@@ -268,7 +329,7 @@ router.post("/:id/status", (req, res) => {
       new_status,
       operator_type,
       operator_id,
-      operator_name,
+      operator_id,
       remark || "",
     );
     success(res, ticket, "状态已更新");

@@ -1,9 +1,11 @@
 const express = require("express");
 const WelfareDAO = require("../database/welfareDAO");
+const FollowupDAO = require("../database/followupDAO");
 const { CLAIM_STATUSES } = require("../database/constants");
 
 const router = express.Router();
 const welfareDAO = new WelfareDAO();
+const followupDAO = new FollowupDAO();
 
 function success(res, data = null, message = "ok") {
   res.json({ code: 0, message, data });
@@ -225,8 +227,14 @@ router.get("/claims/no/:claim_no", (req, res) => {
 
 router.post("/claims", (req, res) => {
   try {
-    const { worker_id, policy_id, worker_policy_id, submitted_documents } =
-      req.body;
+    const {
+      worker_id,
+      policy_id,
+      worker_policy_id,
+      submitted_documents,
+      operator_id,
+      operator_name,
+    } = req.body;
     if (!worker_id || !policy_id) return fail(res, "家政人员ID和政策ID必填");
     const check = welfareDAO.checkClaimEligibility(
       worker_id,
@@ -242,7 +250,17 @@ router.post("/claims", (req, res) => {
       worker_policy_id,
       submitted_documents,
     });
-    success(res, c, "申领提交成功");
+    let autoPlans = [];
+    try {
+      autoPlans = followupDAO.generatePlanForClaim(
+        c.id,
+        operator_id,
+        operator_name,
+      );
+    } catch (e) {
+      console.warn("自动生成跟进计划失败:", e.message);
+    }
+    success(res, { claim: c, auto_followups: autoPlans }, "申领提交成功");
   } catch (e) {
     fail(res, e.message);
   }
@@ -250,7 +268,14 @@ router.post("/claims", (req, res) => {
 
 router.post("/claims/:id/review", (req, res) => {
   try {
-    const { status, reviewed_by, review_remark, approved_amount } = req.body;
+    const {
+      status,
+      reviewed_by,
+      review_remark,
+      approved_amount,
+      operator_id,
+      operator_name,
+    } = req.body;
     if (!status || !reviewed_by) return fail(res, "审核状态和审核人必填");
     if (!["reviewing", "approved", "rejected"].includes(status))
       return fail(res, "无效的审核状态");
@@ -263,9 +288,21 @@ router.post("/claims/:id/review", (req, res) => {
       review_remark,
       approved_amount,
     });
+    let extraPlans = [];
+    try {
+      if (status === "approved") {
+        extraPlans = followupDAO.generatePlanForClaim(
+          c.id,
+          operator_id || reviewed_by,
+          operator_name || review_remark ? "系统" : undefined,
+        );
+      }
+    } catch (e) {
+      console.warn("审核后生成跟进计划失败:", e.message);
+    }
     success(
       res,
-      c,
+      { claim: c, extra_followups: extraPlans },
       status === "approved"
         ? "审核通过"
         : status === "rejected"

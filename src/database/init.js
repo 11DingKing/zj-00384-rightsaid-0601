@@ -11,6 +11,21 @@ const db = new Database(dbPath);
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
+function columnExists(tableName, columnName) {
+  const row = db
+    .prepare(`PRAGMA table_info(${tableName})`)
+    .all()
+    .find((c) => c.name === columnName);
+  return !!row;
+}
+
+function addColumnIfMissing(tableName, columnName, columnDef) {
+  if (!columnExists(tableName, columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
+    console.log(`  + 表 ${tableName} 新增列: ${columnName}`);
+  }
+}
+
 function createTables() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS domestic_workers (
@@ -57,6 +72,11 @@ function createTables() {
       escalated_reason TEXT,
       policy_reference TEXT,
       final_result TEXT,
+      priority TEXT DEFAULT 'normal',
+      risk_level TEXT DEFAULT 'low',
+      sla_deadline TEXT,
+      involved_amount REAL DEFAULT 0,
+      tags TEXT,
       created_at TEXT DEFAULT (datetime('now','localtime')),
       accepted_at TEXT,
       mediated_at TEXT,
@@ -144,19 +164,121 @@ function createTables() {
       FOREIGN KEY (reviewed_by) REFERENCES specialists(id)
     );
 
+    CREATE TABLE IF NOT EXISTS mediation_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER NOT NULL,
+      round_no INTEGER NOT NULL DEFAULT 1,
+      mediation_date TEXT NOT NULL,
+      mediator_id INTEGER,
+      mediator_name TEXT,
+      summary TEXT NOT NULL,
+      next_action TEXT,
+      next_deadline TEXT,
+      location TEXT,
+      duration_minutes INTEGER DEFAULT 0,
+      operator_id INTEGER,
+      operator_name TEXT,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime')),
+      FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+      FOREIGN KEY (mediator_id) REFERENCES specialists(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS mediation_participants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mediation_record_id INTEGER NOT NULL,
+      participant_type TEXT NOT NULL,
+      participant_name TEXT NOT NULL,
+      participant_role TEXT,
+      attitude TEXT,
+      demands TEXT,
+      concessions TEXT,
+      signature INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      FOREIGN KEY (mediation_record_id) REFERENCES mediation_records(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS followup_plans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER,
+      claim_id INTEGER,
+      worker_id INTEGER NOT NULL,
+      specialist_id INTEGER,
+      plan_type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      due_date TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      priority TEXT DEFAULT 'normal',
+      result TEXT,
+      completed_at TEXT,
+      related_policy_id INTEGER,
+      source_type TEXT DEFAULT 'manual',
+      source_id INTEGER,
+      creator_id INTEGER,
+      creator_name TEXT,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      updated_at TEXT DEFAULT (datetime('now','localtime')),
+      FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE SET NULL,
+      FOREIGN KEY (claim_id) REFERENCES policy_claims(id) ON DELETE SET NULL,
+      FOREIGN KEY (worker_id) REFERENCES domestic_workers(id),
+      FOREIGN KEY (specialist_id) REFERENCES specialists(id),
+      FOREIGN KEY (related_policy_id) REFERENCES welfare_policies(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      specialist_id INTEGER,
+      ticket_id INTEGER,
+      claim_id INTEGER,
+      followup_id INTEGER,
+      reminder_type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT,
+      priority TEXT DEFAULT 'normal',
+      status TEXT NOT NULL DEFAULT 'unread',
+      due_date TEXT,
+      read_at TEXT,
+      processed_at TEXT,
+      processed_by INTEGER,
+      processed_note TEXT,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      FOREIGN KEY (specialist_id) REFERENCES specialists(id),
+      FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+      FOREIGN KEY (claim_id) REFERENCES policy_claims(id) ON DELETE CASCADE,
+      FOREIGN KEY (followup_id) REFERENCES followup_plans(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tickets_type ON tickets(type);
     CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
     CREATE INDEX IF NOT EXISTS idx_tickets_worker ON tickets(worker_id);
     CREATE INDEX IF NOT EXISTS idx_tickets_specialist ON tickets(specialist_id);
     CREATE INDEX IF NOT EXISTS idx_tickets_created ON tickets(created_at);
+    CREATE INDEX IF NOT EXISTS idx_tickets_priority ON tickets(priority);
+    CREATE INDEX IF NOT EXISTS idx_tickets_risk ON tickets(risk_level);
     CREATE INDEX IF NOT EXISTS idx_communications_ticket ON communications(ticket_id);
     CREATE INDEX IF NOT EXISTS idx_ticket_logs_ticket ON ticket_logs(ticket_id);
     CREATE INDEX IF NOT EXISTS idx_worker_policies_worker ON worker_policies(worker_id);
     CREATE INDEX IF NOT EXISTS idx_policy_claims_worker ON policy_claims(worker_id);
     CREATE INDEX IF NOT EXISTS idx_policy_claims_status ON policy_claims(status);
+    CREATE INDEX IF NOT EXISTS idx_mediation_records_ticket ON mediation_records(ticket_id);
+    CREATE INDEX IF NOT EXISTS idx_mediation_participants_record ON mediation_participants(mediation_record_id);
+    CREATE INDEX IF NOT EXISTS idx_followup_worker ON followup_plans(worker_id);
+    CREATE INDEX IF NOT EXISTS idx_followup_specialist ON followup_plans(specialist_id);
+    CREATE INDEX IF NOT EXISTS idx_followup_status ON followup_plans(status);
+    CREATE INDEX IF NOT EXISTS idx_followup_due ON followup_plans(due_date);
+    CREATE INDEX IF NOT EXISTS idx_reminders_specialist ON reminders(specialist_id);
+    CREATE INDEX IF NOT EXISTS idx_reminders_status ON reminders(status);
+    CREATE INDEX IF NOT EXISTS idx_reminders_type ON reminders(reminder_type);
   `);
 
-  console.log("数据库表结构创建完成");
+  addColumnIfMissing("tickets", "priority", "TEXT DEFAULT 'normal'");
+  addColumnIfMissing("tickets", "risk_level", "TEXT DEFAULT 'low'");
+  addColumnIfMissing("tickets", "sla_deadline", "TEXT");
+  addColumnIfMissing("tickets", "involved_amount", "REAL DEFAULT 0");
+  addColumnIfMissing("tickets", "tags", "TEXT");
+
+  console.log("数据库表结构创建/升级完成");
 }
 
 function seedData() {
@@ -1156,13 +1278,444 @@ function seedData() {
     "text",
   );
 
-  console.log("种子数据初始化完成");
+  const ticketRiskPriority = [
+    {
+      id: ticket1Id,
+      type: "unpaid_wages",
+      priority: "high",
+      risk_level: "high",
+      amount: 28000,
+      created: "2024-06-01 09:30:00",
+    },
+    {
+      id: ticket2Id,
+      type: "work_injury",
+      priority: "urgent",
+      risk_level: "extreme",
+      amount: 18000,
+      created: "2024-06-02 14:20:00",
+    },
+    {
+      id: ticket3Id,
+      type: "contract_dispute",
+      priority: "normal",
+      risk_level: "medium",
+      amount: 3000,
+      created: "2024-05-20 10:00:00",
+    },
+    {
+      id: ticket4Id,
+      type: "complaint_appeal",
+      priority: "normal",
+      risk_level: "low",
+      amount: 5000,
+      created: "2024-06-08 09:15:00",
+    },
+    {
+      id: ticket5Id,
+      type: "unpaid_wages",
+      priority: "high",
+      risk_level: "high",
+      amount: 12000,
+      created: "2024-06-15 16:45:00",
+    },
+    {
+      id: ticket6Id,
+      type: "work_injury",
+      priority: "high",
+      risk_level: "medium",
+      amount: 3200,
+      created: "2024-04-18 13:00:00",
+    },
+    {
+      id: ticket7Id,
+      type: "contract_dispute",
+      priority: "normal",
+      risk_level: "medium",
+      amount: 2000,
+      created: "2024-06-12 11:30:00",
+    },
+  ];
+
+  const { calculateSLADeadline } = require("./constants");
+
+  ticketRiskPriority.forEach((t) => {
+    const sla_deadline = calculateSLADeadline(t.created, t.type, t.priority);
+    db.prepare(
+      `UPDATE tickets SET priority = ?, risk_level = ?, sla_deadline = ?, involved_amount = ? WHERE id = ?`,
+    ).run(t.priority, t.risk_level, sla_deadline, t.amount, t.id);
+  });
+
+  const insertMediationRecord = db.prepare(`
+    INSERT INTO mediation_records (ticket_id, round_no, mediation_date, mediator_id, mediator_name, summary, next_action, next_deadline, location, duration_minutes, operator_id, operator_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insertParticipant = db.prepare(`
+    INSERT INTO mediation_participants (mediation_record_id, participant_type, participant_name, participant_role, attitude, demands, concessions, signature)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const mr1Id = insertMediationRecord.run(
+    ticket1Id,
+    1,
+    "2024-06-03 14:00:00",
+    specialistIds[1],
+    "钱晓红",
+    "第一次调解：双方到场陈述情况，张桂芳出示合同和已收款记录，沈女士对服务质量提出具体不满。双方对欠款金额28000元无异议，但对扣款金额分歧较大。",
+    "沈女士需在3日内提供服务不满意的具体证据（照片、记录等），专员另行组织第二次调解",
+    "2024-06-08 18:00:00",
+    "服务中心调解室A",
+    90,
+    specialistIds[1],
+    "钱晓红",
+  ).lastInsertRowid;
+  insertParticipant.run(
+    mr1Id,
+    "worker",
+    "张桂芳",
+    "家政人员（申诉方）",
+    "cooperative",
+    "要求全额支付剩余28000元服务费",
+    "如对方确实有证据可适当让步5%",
+    1,
+  );
+  insertParticipant.run(
+    mr1Id,
+    "client",
+    "沈女士",
+    "雇主（被申诉方）",
+    "partial",
+    "只愿意再支付5000元，认为服务质量有问题",
+    "可考虑提高到8000元",
+    1,
+  );
+  insertParticipant.run(
+    mr1Id,
+    "specialist",
+    "钱晓红",
+    "调解专员",
+    "cooperative",
+    null,
+    null,
+    0,
+  );
+
+  const mr2Id = insertMediationRecord.run(
+    ticket3Id,
+    1,
+    "2024-05-25 10:00:00",
+    specialistIds[3],
+    "李文静",
+    "第一次调解：李秀英出示合同，合同约定月均25天派单，押金3000元。中介公司承认实际派单量不足，但认为李秀英有拒单行为。",
+    "中介公司需在2日内提供派单记录和拒单证据，李秀英准备好路程证明材料",
+    "2024-05-30 18:00:00",
+    "服务中心调解室B",
+    75,
+    specialistIds[3],
+    "李文静",
+  ).lastInsertRowid;
+  insertParticipant.run(
+    mr2Id,
+    "worker",
+    "李秀英",
+    "家政人员（申诉方）",
+    "cooperative",
+    "要求退还押金3000元并赔偿误工费",
+    "误工费可协商，押金必须退",
+    1,
+  );
+  insertParticipant.run(
+    mr2Id,
+    "client",
+    "王经理",
+    "中介公司代表",
+    "partial",
+    "只同意退押金50%，因有拒单记录",
+    "如有证据证明派单不合理可全退",
+    1,
+  );
+
+  const mr3Id = insertMediationRecord.run(
+    ticket3Id,
+    2,
+    "2024-06-05 15:30:00",
+    specialistIds[3],
+    "李文静",
+    "第二次调解：中介公司无法提供拒单的有效证据，且承认派单距离确实较远。经调解，中介同意全额退还押金3000元并补偿误工损失1000元。",
+    "双方签署调解协议，款项当场结清，工单办结",
+    null,
+    "服务中心调解室B",
+    60,
+    specialistIds[3],
+    "李文静",
+  ).lastInsertRowid;
+  insertParticipant.run(
+    mr3Id,
+    "worker",
+    "李秀英",
+    "家政人员（申诉方）",
+    "cooperative",
+    null,
+    "同意方案，放弃其他诉求",
+    1,
+  );
+  insertParticipant.run(
+    mr3Id,
+    "client",
+    "王经理",
+    "中介公司代表",
+    "cooperative",
+    null,
+    "同意方案，当场转账4000元",
+    1,
+  );
+
+  const insertFollowup = db.prepare(`
+    INSERT INTO followup_plans (ticket_id, claim_id, worker_id, specialist_id, plan_type, title, description, due_date, status, priority, result, completed_at, related_policy_id, source_type, source_id, creator_id, creator_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  insertFollowup.run(
+    ticket2Id,
+    null,
+    workerIds[4],
+    specialistIds[2],
+    "material_collection",
+    "收集工伤认定材料",
+    "需向陈淑珍收集：1.医院诊断证明原件 2.住院病历 3.医疗费发票 4.雇主信息确认 5.事发经过书面说明",
+    "2024-06-15 18:00:00",
+    "in_progress",
+    "urgent",
+    "已收集诊断证明和发票，病历待补",
+    null,
+    policyIds[0],
+    "auto",
+    ticket2Id,
+    specialistIds[2],
+    "孙建国",
+  );
+  insertFollowup.run(
+    ticket2Id,
+    null,
+    workerIds[4],
+    directorId,
+    "escalation",
+    "对接法律援助中心",
+    "因雇主态度强硬拒绝调解，需对接市总工会法律援助中心，评估诉讼可行性",
+    "2024-06-20 18:00:00",
+    "pending",
+    "urgent",
+    null,
+    null,
+    policyIds[5],
+    "manual",
+    ticket2Id,
+    directorId,
+    "赵明远",
+  );
+  insertFollowup.run(
+    ticket2Id,
+    null,
+    workerIds[4],
+    specialistIds[2],
+    "policy_apply",
+    "启动困难帮扶基金申请",
+    "协助陈淑珍申请WEL-001困难家政人员帮扶基金，整理困难证明材料",
+    "2024-06-25 18:00:00",
+    "pending",
+    "high",
+    null,
+    null,
+    policyIds[5],
+    "auto",
+    ticket2Id,
+    specialistIds[2],
+    "孙建国",
+  );
+  insertFollowup.run(
+    ticket1Id,
+    null,
+    workerIds[0],
+    specialistIds[1],
+    "material_collection",
+    "催促雇主方提交证据",
+    "催促沈女士在6月8日前提交服务质量不满意的具体证据材料，否则视为无证据",
+    "2024-06-08 18:00:00",
+    "pending",
+    "high",
+    null,
+    null,
+    null,
+    "manual",
+    ticket1Id,
+    specialistIds[1],
+    "钱晓红",
+  );
+  insertFollowup.run(
+    ticket1Id,
+    null,
+    workerIds[0],
+    specialistIds[1],
+    "visit_return",
+    "电话回访张桂芳了解近况",
+    "了解张桂芳目前生活状况，是否有新的证据或线索，安抚情绪",
+    "2024-06-10 18:00:00",
+    "pending",
+    "normal",
+    null,
+    null,
+    null,
+    "manual",
+    ticket1Id,
+    specialistIds[1],
+    "钱晓红",
+  );
+  insertFollowup.run(
+    ticket7Id,
+    null,
+    workerIds[6],
+    specialistIds[7],
+    "visit_return",
+    "向何女士了解情况",
+    "联系何女士确认合同解除原因，了解其母亲到岗的具体情况",
+    "2024-06-16 18:00:00",
+    "pending",
+    "normal",
+    null,
+    null,
+    null,
+    "manual",
+    ticket7Id,
+    specialistIds[7],
+    "陈志刚",
+  );
+  insertFollowup.run(
+    ticket5Id,
+    null,
+    workerIds[5],
+    null,
+    "record_remind",
+    "分派工单并首次联系",
+    "此工单待分派专员，分派后需立即联系刘玉琴了解详细情况",
+    "2024-06-17 18:00:00",
+    "pending",
+    "high",
+    null,
+    null,
+    null,
+    "system",
+    ticket5Id,
+    null,
+    "系统提醒",
+  );
+  insertFollowup.run(
+    null,
+    3,
+    workerIds[4],
+    specialistIds[2],
+    "material_collection",
+    "补充困难证明材料",
+    "困难帮扶基金申请需补充：1.家庭收入证明 2.医疗费用汇总单 3.低保证明或困难认定",
+    "2024-06-30 18:00:00",
+    "pending",
+    "high",
+    null,
+    null,
+    policyIds[5],
+    "auto",
+    3,
+    specialistIds[2],
+    "孙建国",
+  );
+
+  const insertReminder = db.prepare(`
+    INSERT INTO reminders (specialist_id, ticket_id, claim_id, followup_id, reminder_type, title, content, priority, status, due_date)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  insertReminder.run(
+    specialistIds[1],
+    ticket1Id,
+    null,
+    null,
+    "sla_warning",
+    "【SLA预警】欠薪工单TK202406001剩余24小时处理时限",
+    "工单「客户拖欠月嫂服务费28000元」SLA截止时间临近，当前状态：调解中。请加快处理进度。",
+    "high",
+    "unread",
+    "2024-06-08 18:00:00",
+  );
+  insertReminder.run(
+    specialistIds[2],
+    ticket2Id,
+    null,
+    null,
+    "sla_overdue",
+    "【SLA逾期】工伤工单TK202406002已超过处理时限",
+    "工单「擦窗摔伤骨折，雇主拒绝承担医疗费用」已升级，但处理流程需加快。当前已对接法律援助，需持续跟进。",
+    "urgent",
+    "unread",
+    "2024-06-10 18:00:00",
+  );
+  insertReminder.run(
+    specialistIds[1],
+    null,
+    null,
+    4,
+    "followup_due",
+    "【跟进到期】需催促雇主方提交证据",
+    "跟进计划「催促雇主方提交证据」截止日期6月8日，请及时联系沈女士确认证据材料。",
+    "high",
+    "unread",
+    "2024-06-08 18:00:00",
+  );
+  insertReminder.run(
+    specialistIds[2],
+    null,
+    3,
+    8,
+    "material_missing",
+    "【材料缺失】困难帮扶基金申请需补充材料",
+    "申领CLM202401003缺少：家庭收入证明、医疗费用汇总单。请及时联系陈淑珍补充材料。",
+    "high",
+    "unread",
+    "2024-06-30 18:00:00",
+  );
+  insertReminder.run(
+    specialistIds[3],
+    null,
+    null,
+    null,
+    "record_remind",
+    "【记录提醒】合同纠纷工单请及时更新调解纪要",
+    "您负责的工单中有3条调解中的工单超过5天未更新沟通记录，请及时跟进并记录。",
+    "normal",
+    "unread",
+    null,
+  );
+  insertReminder.run(
+    directorId,
+    null,
+    null,
+    null,
+    "claim_review",
+    "【申领待审】有2条政策申领待审核",
+    "CLM202401002（灵活就业社保补贴）和CLM202401004（岗位补贴）状态为审核中，请尽快完成审核。",
+    "high",
+    "unread",
+    null,
+  );
+
+  console.log("种子数据初始化/补充完成");
   console.log(`  - 家政人员: ${workers.length}人`);
   console.log(`  - 权益专员: ${specialistsInfo.length + 1}人（含主任1人）`);
   console.log(`  - 帮扶政策: ${policies.length}项`);
   console.log(`  - 政策登记: ${workerPolicyData.length}条`);
   console.log(`  - 政策申领: ${claims.length}条`);
-  console.log(`  - 工单数据: 7条（在办3条+已办结4条）`);
+  console.log(`  - 工单数据: 7条（已补充优先级、风险等级、SLA字段）`);
+  console.log(`  - 调解记录: 3条（含8条参与方记录）`);
+  console.log(`  - 跟进计划: 8条`);
+  console.log(`  - 提醒消息: 6条`);
 }
 
 function initDatabase() {

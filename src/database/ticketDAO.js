@@ -8,9 +8,20 @@ const {
   MEDIATION_RESULT_LABELS,
   SPECIALTY_MAP,
   SPECIALIST_LEVELS,
+  PRIORITY_LEVELS,
+  PRIORITY_LABELS,
+  RISK_LEVELS,
+  RISK_LABELS,
   generateTicketNo,
   nowDateTime,
   canTransitionStatus,
+  calculateSLADeadline,
+  calculateSLAStatus,
+  calculateRemainingHours,
+  formatHoursHuman,
+  calculatePriorityScore,
+  autoCalculateRiskLevel,
+  autoCalculatePriority,
 } = require("./constants");
 
 class TicketDAO {
@@ -27,11 +38,20 @@ class TicketDAO {
       client_name,
       client_phone,
       client_company,
+      priority,
+      risk_level,
+      involved_amount,
+      tags,
     } = data;
     const ticket_no = generateTicketNo();
+    const autoRisk =
+      risk_level || autoCalculateRiskLevel(type, title, description);
+    const autoPriority = priority || autoCalculatePriority(type, autoRisk);
+    const created_at = nowDateTime();
+    const sla_deadline = calculateSLADeadline(created_at, type, autoPriority);
     const stmt = this.db.prepare(`
-      INSERT INTO tickets (ticket_no, worker_id, type, title, description, status, client_name, client_phone, client_company)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO tickets (ticket_no, worker_id, type, title, description, status, client_name, client_phone, client_company, priority, risk_level, sla_deadline, involved_amount, tags)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const info = stmt.run(
       ticket_no,
@@ -43,6 +63,11 @@ class TicketDAO {
       client_name || null,
       client_phone || null,
       client_company || null,
+      autoPriority,
+      autoRisk,
+      sla_deadline,
+      involved_amount || 0,
+      tags || null,
     );
     const ticketId = info.lastInsertRowid;
     const worker = this.db
@@ -56,7 +81,7 @@ class TicketDAO {
       "worker",
       worker_id,
       worker ? worker.name : "家政人员",
-      "提交诉求工单",
+      `提交诉求工单（优先级：${PRIORITY_LABELS[autoPriority]}，风险：${RISK_LABELS[autoRisk]}）`,
     );
     return this.getTicketById(ticketId);
   }
@@ -80,6 +105,19 @@ class TicketDAO {
     if (!ticket) return null;
     ticket.type_label = TICKET_TYPE_LABELS[ticket.type] || ticket.type;
     ticket.status_label = TICKET_STATUS_LABELS[ticket.status] || ticket.status;
+    ticket.priority_label = PRIORITY_LABELS[ticket.priority] || ticket.priority;
+    ticket.risk_label = RISK_LABELS[ticket.risk_level] || ticket.risk_level;
+    if (ticket.sla_deadline) {
+      ticket.sla_status = calculateSLAStatus(
+        ticket.created_at,
+        ticket.sla_deadline,
+        ticket.status,
+        ticket.closed_at,
+      );
+      ticket.sla_remaining_hours = calculateRemainingHours(ticket.sla_deadline);
+      ticket.sla_remaining_human = formatHoursHuman(ticket.sla_remaining_hours);
+    }
+    ticket.priority_score = calculatePriorityScore(ticket);
     return ticket;
   }
 
@@ -109,6 +147,14 @@ class TicketDAO {
       where.push("(t.specialist_id = ? OR t.escalated_to = ?)");
       params.push(filter.specialist_id, filter.specialist_id);
     }
+    if (filter.priority) {
+      where.push("t.priority = ?");
+      params.push(filter.priority);
+    }
+    if (filter.risk_level) {
+      where.push("t.risk_level = ?");
+      params.push(filter.risk_level);
+    }
     if (filter.keyword) {
       where.push(
         "(t.title LIKE ? OR t.ticket_no LIKE ? OR t.description LIKE ? OR dw.name LIKE ?)",
@@ -117,15 +163,24 @@ class TicketDAO {
       params.push(k, k, k, k);
     }
     const whereSql = where.length ? "WHERE " + where.join(" AND ") : "";
-    const orderSql =
-      filter.order === "status"
-        ? "ORDER BY t.created_at DESC, t.status"
-        : "ORDER BY t.created_at DESC";
+    let orderSql;
+    if (filter.order === "priority") {
+      orderSql = `ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, t.created_at DESC`;
+    } else if (filter.order === "risk") {
+      orderSql = `ORDER BY CASE t.risk_level WHEN 'extreme' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, t.created_at DESC`;
+    } else if (filter.order === "sla") {
+      orderSql = `ORDER BY t.sla_deadline ASC, t.created_at DESC`;
+    } else if (filter.order === "status") {
+      orderSql = "ORDER BY t.created_at DESC, t.status";
+    } else {
+      orderSql = "ORDER BY t.created_at DESC";
+    }
     const limit = filter.limit ? `LIMIT ${parseInt(filter.limit)}` : "";
     const offset = filter.offset ? `OFFSET ${parseInt(filter.offset)}` : "";
     const sql = `
       SELECT t.id, t.ticket_no, t.worker_id, t.type, t.title, t.status, t.specialist_id,
         t.created_at, t.accepted_at, t.closed_at, t.escalated_at, t.mediated_at,
+        t.priority, t.risk_level, t.sla_deadline, t.involved_amount, t.tags,
         dw.name as worker_name,
         s.name as specialist_name,
         t.client_name
@@ -140,6 +195,19 @@ class TicketDAO {
     rows.forEach((r) => {
       r.type_label = TICKET_TYPE_LABELS[r.type] || r.type;
       r.status_label = TICKET_STATUS_LABELS[r.status] || r.status;
+      r.priority_label = PRIORITY_LABELS[r.priority] || r.priority;
+      r.risk_label = RISK_LABELS[r.risk_level] || r.risk_level;
+      if (r.sla_deadline) {
+        r.sla_status = calculateSLAStatus(
+          r.created_at,
+          r.sla_deadline,
+          r.status,
+          r.closed_at,
+        );
+        r.sla_remaining_hours = calculateRemainingHours(r.sla_deadline);
+        r.sla_remaining_human = formatHoursHuman(r.sla_remaining_hours);
+      }
+      r.priority_score = calculatePriorityScore(r);
     });
     return rows;
   }
@@ -516,6 +584,138 @@ class TicketDAO {
         r.new_status_label = TICKET_STATUS_LABELS[r.new_status] || r.new_status;
     });
     return rows;
+  }
+
+  updateTicketFields(ticket_id, data, operator_id, operator_name) {
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    const allowed = [
+      "priority",
+      "risk_level",
+      "involved_amount",
+      "tags",
+      "title",
+      "description",
+      "client_name",
+      "client_phone",
+      "client_company",
+      "policy_reference",
+    ];
+    const sets = [];
+    const values = [];
+    const changes = [];
+    allowed.forEach((f) => {
+      if (data[f] !== undefined) {
+        const oldVal = ticket[f];
+        const newVal = data[f];
+        if (String(oldVal) !== String(newVal)) {
+          sets.push(`${f} = ?`);
+          values.push(newVal);
+          const labelMap = {
+            priority: "优先级",
+            risk_level: "风险等级",
+            involved_amount: "涉及金额",
+            tags: "标签",
+            title: "标题",
+            description: "描述",
+            client_name: "客户名称",
+            client_phone: "客户电话",
+            client_company: "客户公司",
+            policy_reference: "对接政策",
+          };
+          const oldLabel =
+            f === "priority"
+              ? PRIORITY_LABELS[oldVal] || oldVal
+              : f === "risk_level"
+                ? RISK_LABELS[oldVal] || oldVal
+                : oldVal;
+          const newLabel =
+            f === "priority"
+              ? PRIORITY_LABELS[newVal] || newVal
+              : f === "risk_level"
+                ? RISK_LABELS[newVal] || newVal
+                : newVal;
+          changes.push(`${labelMap[f] || f}: ${oldLabel} → ${newLabel}`);
+        }
+      }
+    });
+    if (data.priority && !sets.includes("sla_deadline = ?")) {
+      const newSla = calculateSLADeadline(
+        ticket.created_at,
+        ticket.type,
+        data.priority,
+      );
+      if (newSla !== ticket.sla_deadline) {
+        sets.push("sla_deadline = ?");
+        values.push(newSla);
+        changes.push(`SLA截止日期调整为: ${newSla}`);
+      }
+    }
+    if (sets.length === 0) return ticket;
+    sets.push("updated_at = ?");
+    values.push(nowDateTime());
+    values.push(ticket_id);
+    this.db
+      .prepare(`UPDATE tickets SET ${sets.join(", ")} WHERE id = ?`)
+      .run(...values);
+    if (changes.length > 0 && (operator_id || operator_name)) {
+      this.addLog(
+        ticket_id,
+        "update",
+        ticket.status,
+        ticket.status,
+        "specialist",
+        operator_id || null,
+        operator_name || "权益专员",
+        changes.join("；"),
+      );
+    }
+    return this.getTicketById(ticket_id);
+  }
+
+  getWorkerTicketHistory(worker_id) {
+    const tickets = this.listTickets({
+      worker_id,
+      order: "created_at",
+      limit: 100,
+    });
+    const closed = tickets.filter((t) => t.status === TICKET_STATUSES.CLOSED);
+    const escalated = tickets.filter(
+      (t) => t.status === TICKET_STATUSES.ESCALATED || t.escalated_at,
+    );
+    const byType = {};
+    Object.values(TICKET_TYPES).forEach((type) => {
+      byType[type] = {
+        type,
+        label: TICKET_TYPE_LABELS[type],
+        total: 0,
+        open: 0,
+        closed: 0,
+        escalated: 0,
+      };
+    });
+    tickets.forEach((t) => {
+      if (!byType[t.type]) return;
+      byType[t.type].total++;
+      if (t.status === TICKET_STATUSES.CLOSED) byType[t.type].closed++;
+      else byType[t.type].open++;
+      if (t.escalated_at) byType[t.type].escalated++;
+    });
+    return {
+      worker_id,
+      total_tickets: tickets.length,
+      open_count: tickets.filter((t) => t.status !== TICKET_STATUSES.CLOSED)
+        .length,
+      closed_count: closed.length,
+      escalated_count: escalated.length,
+      total_involved_amount: tickets.reduce(
+        (s, t) => s + (t.involved_amount || 0),
+        0,
+      ),
+      by_type: byType,
+      latest_tickets: tickets.slice(0, 10),
+      all_tickets: tickets,
+    };
   }
 }
 
