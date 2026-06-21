@@ -30,6 +30,25 @@ const TICKET_STATUS_LABELS = {
   [TICKET_STATUSES.CLOSED]: "已办结",
 };
 
+const TICKET_OPEN_STATUSES = [
+  TICKET_STATUSES.PENDING,
+  TICKET_STATUSES.MEDIATING,
+  TICKET_STATUSES.MEDIATED,
+  TICKET_STATUSES.ESCALATED,
+];
+
+const TICKET_CLOSED_STATUSES = [TICKET_STATUSES.CLOSED];
+
+const TICKET_STATUS_GROUPS = {
+  OPEN: "open",
+  CLOSED: "closed",
+};
+
+const TICKET_STATUS_GROUP_LABELS = {
+  [TICKET_STATUS_GROUPS.OPEN]: "进行中",
+  [TICKET_STATUS_GROUPS.CLOSED]: "已办结",
+};
+
 const TICKET_STATUS_FLOW = {
   [TICKET_STATUSES.PENDING]: [
     TICKET_STATUSES.MEDIATING,
@@ -66,12 +85,36 @@ const MEDIATION_RESULT_LABELS = {
   [MEDIATION_RESULTS.DISAGREED]: "调解未成",
 };
 
+const MEDIATION_SUCCESS_RESULTS = [
+  MEDIATION_RESULTS.AGREED,
+  MEDIATION_RESULTS.PARTIALLY_AGREED,
+  MEDIATION_RESULTS.INSURANCE_CLAIMED,
+];
+
+const MEDIATION_FAILURE_RESULTS = [MEDIATION_RESULTS.DISAGREED];
+
 const CLAIM_STATUSES = {
   PENDING: "pending",
   REVIEWING: "reviewing",
   APPROVED: "approved",
   REJECTED: "rejected",
   PAID: "paid",
+};
+
+const CLAIM_OPEN_STATUSES = [CLAIM_STATUSES.PENDING, CLAIM_STATUSES.REVIEWING];
+
+const CLAIM_FINAL_STATUSES = [
+  CLAIM_STATUSES.APPROVED,
+  CLAIM_STATUSES.REJECTED,
+  CLAIM_STATUSES.PAID,
+];
+
+const CLAIM_BENEFIT_STATUSES = [CLAIM_STATUSES.APPROVED, CLAIM_STATUSES.PAID];
+
+const CLAIM_STATUS_GROUPS = {
+  OPEN: "open",
+  FINAL: "final",
+  BENEFIT: "benefit",
 };
 
 const ELIGIBILITY_STATUSES = {
@@ -430,15 +473,65 @@ function formatHoursHuman(hours) {
   return `${sign}${(days / 30).toFixed(1)}个月`;
 }
 
+function isTicketOpen(status) {
+  return TICKET_OPEN_STATUSES.includes(status);
+}
+
+function isTicketClosed(status) {
+  return TICKET_CLOSED_STATUSES.includes(status);
+}
+
+function getTicketStatusGroup(status) {
+  if (isTicketClosed(status)) return TICKET_STATUS_GROUPS.CLOSED;
+  return TICKET_STATUS_GROUPS.OPEN;
+}
+
+function isMediationSuccess(result) {
+  return MEDIATION_SUCCESS_RESULTS.includes(result);
+}
+
+function isMediationFailure(result) {
+  return MEDIATION_FAILURE_RESULTS.includes(result);
+}
+
+function isClaimOpen(status) {
+  return CLAIM_OPEN_STATUSES.includes(status);
+}
+
+function isClaimFinal(status) {
+  return CLAIM_FINAL_STATUSES.includes(status);
+}
+
+function isClaimBenefit(status) {
+  return CLAIM_BENEFIT_STATUSES.includes(status);
+}
+
+function getClaimStatusGroup(status) {
+  if (CLAIM_BENEFIT_STATUSES.includes(status))
+    return CLAIM_STATUS_GROUPS.BENEFIT;
+  if (CLAIM_FINAL_STATUSES.includes(status)) return CLAIM_STATUS_GROUPS.FINAL;
+  return CLAIM_STATUS_GROUPS.OPEN;
+}
+
 module.exports = {
   TICKET_TYPES,
   TICKET_TYPE_LABELS,
   TICKET_STATUSES,
   TICKET_STATUS_LABELS,
   TICKET_STATUS_FLOW,
+  TICKET_OPEN_STATUSES,
+  TICKET_CLOSED_STATUSES,
+  TICKET_STATUS_GROUPS,
+  TICKET_STATUS_GROUP_LABELS,
   MEDIATION_RESULTS,
   MEDIATION_RESULT_LABELS,
+  MEDIATION_SUCCESS_RESULTS,
+  MEDIATION_FAILURE_RESULTS,
   CLAIM_STATUSES,
+  CLAIM_OPEN_STATUSES,
+  CLAIM_FINAL_STATUSES,
+  CLAIM_BENEFIT_STATUSES,
+  CLAIM_STATUS_GROUPS,
   ELIGIBILITY_STATUSES,
   ELIGIBILITY_STATUS_LABELS,
   SPECIALIST_LEVELS,
@@ -465,6 +558,15 @@ module.exports = {
   generateClaimNo,
   nowDateTime,
   canTransitionStatus,
+  isTicketOpen,
+  isTicketClosed,
+  getTicketStatusGroup,
+  isMediationSuccess,
+  isMediationFailure,
+  isClaimOpen,
+  isClaimFinal,
+  isClaimBenefit,
+  getClaimStatusGroup,
   parseDocumentList,
   checkDocumentsComplete,
   calculateSLADeadline,

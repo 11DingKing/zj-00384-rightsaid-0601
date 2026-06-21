@@ -436,6 +436,47 @@ class TicketDAO {
     return this.getTicketById(ticket_id);
   }
 
+  deescalateTicket(ticket_id, data) {
+    const { specialist_id, deescalate_reason, operator_id, operator_name } =
+      data;
+    const ticket = this.getTicketById(ticket_id);
+    if (!ticket) throw new Error("工单不存在");
+    if (ticket.status !== TICKET_STATUSES.ESCALATED) {
+      throw new Error("仅已升级工单可降级");
+    }
+    const targetSpecialist = specialist_id || ticket.specialist_id;
+    if (!targetSpecialist) {
+      throw new Error("需指定降级后的负责专员");
+    }
+    const specialist = this.db
+      .prepare("SELECT name FROM specialists WHERE id = ?")
+      .get(targetSpecialist);
+    this.db
+      .prepare(
+        `
+      UPDATE tickets SET status = ?, specialist_id = ?, updated_at = ? WHERE id = ?
+    `,
+      )
+      .run(
+        TICKET_STATUSES.MEDIATING,
+        targetSpecialist,
+        nowDateTime(),
+        ticket_id,
+      );
+    this.addLog(
+      ticket_id,
+      "deescalate",
+      ticket.status,
+      TICKET_STATUSES.MEDIATING,
+      "specialist",
+      operator_id,
+      operator_name,
+      `降级处理：${deescalate_reason || "主任处理完毕，退回专员跟进"}` +
+        (specialist ? `，转至${specialist.name}继续跟进` : ""),
+    );
+    return this.getTicketById(ticket_id);
+  }
+
   closeTicket(ticket_id, data) {
     const { final_result, operator_id, operator_name } = data;
     const ticket = this.getTicketById(ticket_id);

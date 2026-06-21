@@ -1,12 +1,14 @@
 const {
   getDb,
   CLAIM_STATUSES,
+  CLAIM_BENEFIT_STATUSES,
   ELIGIBILITY_STATUSES,
   ELIGIBILITY_STATUS_LABELS,
   SPECIALIST_LEVELS,
   generateClaimNo,
   nowDateTime,
   checkDocumentsComplete,
+  isClaimBenefit,
 } = require("./constants");
 
 class WelfareDAO {
@@ -169,14 +171,15 @@ class WelfareDAO {
   }
 
   listWorkersWithPolicyCounts() {
+    const benefitPlaceholders = CLAIM_BENEFIT_STATUSES.map(() => "?").join(",");
     return this.db
       .prepare(
         `
       SELECT
         dw.id, dw.name, dw.phone, dw.work_type, dw.register_date, dw.status,
         COUNT(DISTINCT wp.policy_id) as policy_count,
-        COUNT(DISTINCT CASE WHEN pc.status = 'approved' OR pc.status = 'paid' THEN pc.id END) as approved_claim_count,
-        SUM(CASE WHEN pc.status = 'approved' OR pc.status = 'paid' THEN pc.approved_amount ELSE 0 END) as total_benefit
+        COUNT(DISTINCT CASE WHEN pc.status IN (${benefitPlaceholders}) THEN pc.id END) as approved_claim_count,
+        SUM(CASE WHEN pc.status IN (${benefitPlaceholders}) THEN pc.approved_amount ELSE 0 END) as total_benefit
       FROM domestic_workers dw
       LEFT JOIN worker_policies wp ON dw.id = wp.worker_id
       LEFT JOIN policy_claims pc ON dw.id = pc.worker_id
@@ -184,7 +187,7 @@ class WelfareDAO {
       ORDER BY dw.register_date DESC
     `,
       )
-      .all();
+      .all(...CLAIM_BENEFIT_STATUSES, ...CLAIM_BENEFIT_STATUSES);
   }
 
   getWorkerProtectionArchive(worker_id) {

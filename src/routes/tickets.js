@@ -284,6 +284,23 @@ router.post("/:id/escalate", (req, res) => {
   }
 });
 
+router.post("/:id/deescalate", (req, res) => {
+  try {
+    const { specialist_id, deescalate_reason, operator_id, operator_name } =
+      req.body;
+    if (!operator_id || !operator_name) return fail(res, "操作人信息缺失");
+    const ticket = ticketDAO.deescalateTicket(req.params.id, {
+      specialist_id,
+      deescalate_reason,
+      operator_id,
+      operator_name,
+    });
+    success(res, ticket, "已降级处理，退回专员跟进");
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
 router.post("/:id/close", (req, res) => {
   try {
     const { final_result, operator_id, operator_name } = req.body;

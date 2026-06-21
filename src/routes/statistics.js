@@ -4,10 +4,15 @@ const {
   getDb,
   TICKET_TYPES,
   TICKET_TYPE_LABELS,
+  TICKET_STATUSES,
+  TICKET_OPEN_STATUSES,
+  TICKET_CLOSED_STATUSES,
   PRIORITY_LEVELS,
   PRIORITY_LABELS,
   RISK_LEVELS,
   RISK_LABELS,
+  isTicketOpen,
+  isTicketClosed,
 } = require("../database/constants");
 
 const router = express.Router();
@@ -121,9 +126,9 @@ router.get("/tickets/closed-depth", (req, res) => {
       .prepare(
         `SELECT t.*, s.name as specialist_name FROM tickets t
        LEFT JOIN specialists s ON t.specialist_id = s.id
-       WHERE t.status = 'closed' ORDER BY t.closed_at DESC`,
+       WHERE t.status = ? ORDER BY t.closed_at DESC`,
       )
-      .all();
+      .all(TICKET_STATUSES.CLOSED);
     const withDuration = allClosed.map((t) => {
       const start = new Date(t.created_at).getTime();
       const end = new Date(t.closed_at).getTime();
@@ -228,8 +233,8 @@ router.get("/specialists/performance", (req, res) => {
     const performance = specialists
       .map((sp) => {
         const spTickets = tickets.filter((t) => t.specialist_id === sp.id);
-        const open = spTickets.filter((t) => t.status !== "closed");
-        const closed = spTickets.filter((t) => t.status === "closed");
+        const open = spTickets.filter((t) => isTicketOpen(t.status));
+        const closed = spTickets.filter((t) => isTicketClosed(t.status));
         const overdue = open.filter(
           (t) => t.sla_deadline && new Date() > new Date(t.sla_deadline),
         );
@@ -299,9 +304,10 @@ router.get("/specialists/performance", (req, res) => {
 router.get("/tickets/sla-overview", (req, res) => {
   try {
     const db = getDb();
+    const openPlaceholders = TICKET_OPEN_STATUSES.map(() => "?").join(",");
     const openTickets = db
-      .prepare("SELECT * FROM tickets WHERE status != 'closed'")
-      .all();
+      .prepare(`SELECT * FROM tickets WHERE status IN (${openPlaceholders})`)
+      .all(...TICKET_OPEN_STATUSES);
     const now = new Date();
     const annotated = openTickets.map((t) => {
       let slaStatus = "none";
@@ -394,9 +400,9 @@ router.get("/summary", (req, res) => {
       mediation: {
         total_closed: mediationStats.total_closed,
         success_count: mediationStats.success_count,
-        escalated_count: mediationStats.escalated_count,
-        success_rate: mediationStats.overall_rate,
-        success_rate_display: mediationStats.overall_rate_display,
+        escalated_count: mediationStats.escalated_total,
+        success_rate: mediationStats.overall_success_rate,
+        success_rate_display: mediationStats.overall_success_rate_display,
         by_type: mediationStats.by_type_label,
       },
       completion: {
@@ -413,13 +419,28 @@ router.get("/summary", (req, res) => {
       },
       policy: {
         total_workers: coverage.total_workers,
+        registered_workers: coverage.registered_workers,
+        benefited_workers: coverage.benefited_workers,
         covered_workers: coverage.covered_workers,
         coverage_rate: coverage.coverage_rate,
         coverage_rate_display: coverage.coverage_rate_display,
+        registration_rate: coverage.registration_rate,
+        registration_rate_display: coverage.registration_rate_display,
+        benefit_rate: coverage.benefit_rate,
+        benefit_rate_display: coverage.benefit_rate_display,
         by_category: coverage.by_category,
         claims: coverage.claims,
       },
     });
+  } catch (e) {
+    fail(res, e.message);
+  }
+});
+
+router.get("/consistency-check", (req, res) => {
+  try {
+    const result = statsDAO.validateConsistency();
+    success(res, result);
   } catch (e) {
     fail(res, e.message);
   }
