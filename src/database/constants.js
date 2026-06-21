@@ -333,15 +333,76 @@ function canTransitionStatus(from, to) {
 
 function parseDocumentList(text) {
   if (!text) return [];
-  return String(text)
+  const str = String(text).trim();
+  if (str.startsWith("[") || str.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item) => {
+            if (typeof item === "string") return item.trim();
+            if (item && item.name) return String(item.name).trim();
+            return null;
+          })
+          .filter(Boolean);
+      }
+    } catch (e) {}
+  }
+  return str
     .split(/[、,，;；\n\r]+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 }
 
+function extractRequiredDocumentNames(requiredText) {
+  if (!requiredText) return [];
+  const str = String(requiredText).trim();
+  if (str.startsWith("[") || str.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item) => {
+            if (typeof item === "string") return true;
+            return item && item.required !== false;
+          })
+          .map((item) => {
+            if (typeof item === "string") return item.trim();
+            return String(item.name).trim();
+          })
+          .filter(Boolean);
+      }
+    } catch (e) {}
+  }
+  return parseDocumentList(requiredText);
+}
+
+function extractSubmittedDocumentNames(submittedText) {
+  if (!submittedText) return [];
+  const str = String(submittedText).trim();
+  if (str.startsWith("[") || str.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item) => {
+            if (typeof item === "string") return true;
+            return item && item.provided !== false;
+          })
+          .map((item) => {
+            if (typeof item === "string") return item.trim();
+            return String(item.name).trim();
+          })
+          .filter(Boolean);
+      }
+    } catch (e) {}
+  }
+  return parseDocumentList(submittedText);
+}
+
 function checkDocumentsComplete(requiredText, submittedText) {
-  const required = parseDocumentList(requiredText);
-  const submitted = parseDocumentList(submittedText);
+  const required = extractRequiredDocumentNames(requiredText);
+  const submitted = extractSubmittedDocumentNames(submittedText);
   const missing = required.filter(
     (r) => !submitted.some((s) => s === r || s.includes(r) || r.includes(s)),
   );
@@ -578,3 +639,34 @@ module.exports = {
   formatHoursHuman,
   getDb,
 };
+
+Object.defineProperties(module.exports, {
+  ticketStatusService: {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return require("../services/ticketStatusService");
+    },
+  },
+  eligibilityService: {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return require("../services/eligibilityService");
+    },
+  },
+  mediationService: {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return require("../services/mediationService");
+    },
+  },
+  policyStatsService: {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return require("../services/policyStatsService");
+    },
+  },
+});

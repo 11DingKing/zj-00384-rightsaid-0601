@@ -1,13 +1,21 @@
+const { getDb, nowDateTime } = require("./constants");
+
+const { TICKET_ACTION_TYPES } = require("../services/ticketStatusService");
+
 const {
-  getDb,
+  validateMediationRecordInput,
+  validateParticipantInput,
+  enrichParticipant,
+  enrichMediationRecord,
+  buildMediationSummary,
+  generateMediationLogRemark,
   PARTICIPANT_TYPES,
   PARTICIPANT_TYPE_LABELS,
   ATTITUDE_TYPES,
   ATTITUDE_LABELS,
   TICKET_TYPE_LABELS,
   TICKET_STATUS_LABELS,
-  nowDateTime,
-} = require("./constants");
+} = require("../services/mediationService");
 
 class MediationDAO {
   constructor() {
@@ -21,12 +29,15 @@ class MediationDAO {
 
   _enrichParticipant(p) {
     if (!p) return null;
-    p.participant_type_label = PARTICIPANT_TYPE_LABELS[p.participant_type] || p.participant_type;
-    p.attitude_label = ATTITUDE_LABELS[p.attitude] || p.attitude || "未记录";
-    return p;
+    return enrichParticipant(p);
   }
 
   createRecord(data) {
+    const inputCheck = validateMediationRecordInput(data);
+    if (!inputCheck.valid) {
+      throw new Error(inputCheck.reasons[0] || "调解记录输入校验失败");
+    }
+
     const {
       ticket_id,
       round_no,
@@ -40,15 +51,18 @@ class MediationDAO {
       duration_minutes,
       operator_id,
       operator_name,
-      participants = [],
     } = data;
-    if (!ticket_id) throw new Error("工单ID不能为空");
-    if (!summary || !String(summary).trim()) throw new Error("调解纪要（summary）不能为空");
+    const participants = inputCheck.cleaned.participants;
+
     const actualDate = mediation_date || nowDateTime();
-    const ticket = this.db.prepare("SELECT id, ticket_no FROM tickets WHERE id = ?").get(ticket_id);
+    const ticket = this.db
+      .prepare("SELECT id, ticket_no FROM tickets WHERE id = ?")
+      .get(ticket_id);
     if (!ticket) throw new Error("工单不存在");
     const existingMax = this.db
-      .prepare("SELECT COALESCE(MAX(round_no), 0) as m FROM mediation_records WHERE ticket_id = ?")
+      .prepare(
+        "SELECT COALESCE(MAX(round_no), 0) as m FROM mediation_records WHERE ticket_id = ?",
+      )
       .get(ticket_id).m;
     const actualRound = round_no || existingMax + 1;
     const stmt = this.db.prepare(`
@@ -75,9 +89,6 @@ class MediationDAO {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     participants.forEach((p) => {
-      if (!p.participant_type || !p.participant_name) return;
-      if (!Object.values(PARTICIPANT_TYPES).includes(p.participant_type)) return;
-      if (p.attitude && !Object.values(ATTITUDE_TYPES).includes(p.attitude)) return;
       pstmt.run(
         recordId,
         p.participant_type,
@@ -95,13 +106,13 @@ class MediationDAO {
     `);
     tLogStmt.run(
       ticket_id,
-      "mediate_record",
+      TICKET_ACTION_TYPES.MEDIATE_RECORD,
       null,
       null,
       "specialist",
       operator_id || null,
       operator_name || "权益专员",
-      `第${actualRound}轮调解纪要已记录；下一步：${next_action || "无"}`,
+      generateMediationLogRemark(actualRound, next_action),
     );
     return this.getRecord(recordId);
   }
@@ -123,10 +134,9 @@ class MediationDAO {
       )
       .get(id);
     if (!r) return null;
-    r.ticket_type_label = TICKET_TYPE_LABELS[r.ticket_type] || r.ticket_type;
-    r.ticket_status_label = TICKET_STATUS_LABELS[r.ticket_status] || r.ticket_status;
-    r.participants = this.listParticipants(id);
-    return this._enrichRecord(r);
+    const enriched = enrichMediationRecord(r);
+    enriched.participants = this.listParticipants(id);
+    return this._enrichRecord(enriched);
   }
 
   listRecordsByTicket(ticket_id) {
@@ -168,7 +178,9 @@ class MediationDAO {
       params.push(filter.type);
     }
     if (filter.keyword) {
-      where.push("(mr.summary LIKE ? OR t.title LIKE ? OR t.ticket_no LIKE ? OR dw.name LIKE ?)");
+      where.push(
+        "(mr.summary LIKE ? OR t.title LIKE ? OR t.ticket_no LIKE ? OR dw.name LIKE ?)",
+      );
       const k = `%${filter.keyword}%`;
       params.push(k, k, k, k);
     }
@@ -192,12 +204,11 @@ class MediationDAO {
     `,
       )
       .all(...params);
-    rows.forEach((r) => {
-      r.ticket_type_label = TICKET_TYPE_LABELS[r.ticket_type] || r.ticket_type;
-      r.ticket_status_label = TICKET_STATUS_LABELS[r.ticket_status] || r.ticket_status;
-      r.participants = this.listParticipants(r.id);
+    return rows.map((r) => {
+      const enriched = enrichMediationRecord(r);
+      enriched.participants = this.listParticipants(r.id);
+      return enriched;
     });
-    return rows;
   }
 
   countRecords(filter = {}) {
@@ -242,13 +253,19 @@ class MediationDAO {
     sets.push("updated_at = ?");
     values.push(nowDateTime());
     values.push(id);
-    this.db.prepare(`UPDATE mediation_records SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+    this.db
+      .prepare(`UPDATE mediation_records SET ${sets.join(", ")} WHERE id = ?`)
+      .run(...values);
     return this.getRecord(id);
   }
 
   addParticipant(record_id, data) {
     const r = this.getRecord(record_id);
     if (!r) throw new Error("调解记录不存在");
+    const check = validateParticipantInput(data);
+    if (!check.valid) {
+      throw new Error(check.reasons[0] || "参与方输入校验失败");
+    }
     const {
       participant_type,
       participant_name,
@@ -258,9 +275,6 @@ class MediationDAO {
       concessions,
       signature,
     } = data;
-    if (!participant_type || !participant_name) throw new Error("参与方类型和名称不能为空");
-    if (!Object.values(PARTICIPANT_TYPES).includes(participant_type)) throw new Error("无效的参与方类型");
-    if (attitude && !Object.values(ATTITUDE_TYPES).includes(attitude)) throw new Error("无效的态度类型");
     const stmt = this.db.prepare(`
       INSERT INTO mediation_participants (mediation_record_id, participant_type, participant_name, participant_role, attitude, demands, concessions, signature)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -279,9 +293,18 @@ class MediationDAO {
   }
 
   updateParticipant(id, data) {
-    const p = this.db.prepare("SELECT * FROM mediation_participants WHERE id = ?").get(id);
+    const p = this.db
+      .prepare("SELECT * FROM mediation_participants WHERE id = ?")
+      .get(id);
     if (!p) throw new Error("参与方记录不存在");
-    const allowed = ["participant_role", "attitude", "demands", "concessions", "signature", "participant_name"];
+    const allowed = [
+      "participant_role",
+      "attitude",
+      "demands",
+      "concessions",
+      "signature",
+      "participant_name",
+    ];
     const sets = [];
     const values = [];
     allowed.forEach((f) => {
@@ -293,71 +316,45 @@ class MediationDAO {
     });
     if (sets.length === 0) return this.getParticipant(id);
     values.push(id);
-    this.db.prepare(`UPDATE mediation_participants SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+    this.db
+      .prepare(
+        `UPDATE mediation_participants SET ${sets.join(", ")} WHERE id = ?`,
+      )
+      .run(...values);
     return this.getParticipant(id);
   }
 
   removeParticipant(id) {
-    const p = this.db.prepare("SELECT * FROM mediation_participants WHERE id = ?").get(id);
+    const p = this.db
+      .prepare("SELECT * FROM mediation_participants WHERE id = ?")
+      .get(id);
     if (!p) throw new Error("参与方记录不存在");
     this.db.prepare("DELETE FROM mediation_participants WHERE id = ?").run(id);
     return true;
   }
 
   getParticipant(id) {
-    const p = this.db.prepare("SELECT * FROM mediation_participants WHERE id = ?").get(id);
+    const p = this.db
+      .prepare("SELECT * FROM mediation_participants WHERE id = ?")
+      .get(id);
     return this._enrichParticipant(p);
   }
 
   listParticipants(record_id) {
     return this.db
-      .prepare("SELECT * FROM mediation_participants WHERE mediation_record_id = ? ORDER BY id ASC")
+      .prepare(
+        "SELECT * FROM mediation_participants WHERE mediation_record_id = ? ORDER BY id ASC",
+      )
       .all(record_id)
       .map((p) => this._enrichParticipant(p));
   }
 
   getMediationSummary(ticket_id) {
     const records = this.listRecordsByTicket(ticket_id);
-    const total_rounds = records.length;
-    const last_record = records.length ? records[records.length - 1] : null;
-    const first_record = records.length ? records[0] : null;
-    const participants_map = {};
-    records.forEach((r) => {
-      r.participants.forEach((p) => {
-        const key = `${p.participant_type}_${p.participant_name}`;
-        if (!participants_map[key]) {
-          participants_map[key] = {
-            participant_type: p.participant_type,
-            participant_type_label: p.participant_type_label,
-            participant_name: p.participant_name,
-            latest_attitude: p.attitude,
-            latest_attitude_label: p.attitude_label,
-            round_count: 0,
-          };
-        }
-        participants_map[key].round_count++;
-        if (p.attitude) {
-          participants_map[key].latest_attitude = p.attitude;
-          participants_map[key].latest_attitude_label = p.attitude_label;
-        }
-      });
-    });
-    const all_participants = Object.values(participants_map);
-    let resistant_count = 0;
-    all_participants.forEach((p) => {
-      if (["resistant", "unavailable"].includes(p.latest_attitude)) resistant_count++;
-    });
+    const summary = buildMediationSummary(records);
     return {
       ticket_id,
-      total_rounds,
-      total_participants: all_participants.length,
-      resistant_count,
-      first_mediation_date: first_record?.mediation_date,
-      last_mediation_date: last_record?.mediation_date,
-      next_action: last_record?.next_action,
-      next_deadline: last_record?.next_deadline,
-      all_participants,
-      records,
+      ...summary,
     };
   }
 }

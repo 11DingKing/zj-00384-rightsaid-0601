@@ -2,14 +2,20 @@ const {
   getDb,
   CLAIM_STATUSES,
   CLAIM_BENEFIT_STATUSES,
-  ELIGIBILITY_STATUSES,
   ELIGIBILITY_STATUS_LABELS,
-  SPECIALIST_LEVELS,
   generateClaimNo,
   nowDateTime,
   checkDocumentsComplete,
-  isClaimBenefit,
 } = require("./constants");
+
+const {
+  CLAIM_ACTION_TYPES,
+  validateClaimAction,
+  validateClaimSubmissionInput,
+  validateClaimReviewInput,
+  validateClaimStatusTransition,
+  buildEligibilityCheckResult,
+} = require("../services/eligibilityService");
 
 class WelfareDAO {
   constructor() {
@@ -218,9 +224,38 @@ class WelfareDAO {
     };
   }
 
+  checkClaimEligibility(worker_id, policy_id, submitted_documents) {
+    const worker = this.db
+      .prepare("SELECT id, name, status FROM domestic_workers WHERE id = ?")
+      .get(worker_id);
+    const policy = this.db
+      .prepare(
+        "SELECT id, policy_code, policy_name, category, status, eligibility, required_documents FROM welfare_policies WHERE id = ?",
+      )
+      .get(policy_id);
+    const workerPolicy = this.db
+      .prepare(
+        "SELECT id, eligibility_status, register_date FROM worker_policies WHERE worker_id = ? AND policy_id = ?",
+      )
+      .get(worker_id, policy_id);
+
+    return buildEligibilityCheckResult({
+      worker,
+      policy,
+      workerPolicy,
+      submitted_documents,
+    });
+  }
+
   createClaim(data) {
     const { worker_id, policy_id, worker_policy_id, submitted_documents } =
       data;
+
+    const inputCheck = validateClaimSubmissionInput({ worker_id, policy_id });
+    if (!inputCheck.valid) {
+      throw new Error(inputCheck.reasons.join("；"));
+    }
+
     const check = this.checkClaimEligibility(
       worker_id,
       policy_id,
@@ -250,118 +285,6 @@ class WelfareDAO {
       submitted_documents || null,
     );
     return this.getClaim(info.lastInsertRowid);
-  }
-
-  checkClaimEligibility(worker_id, policy_id, submitted_documents) {
-    const result = {
-      worker_id,
-      policy_id,
-      worker: null,
-      policy: null,
-      worker_policy: null,
-      qualification: {
-        worker_exists: false,
-        worker_active: false,
-        registered: false,
-        eligible: false,
-        passed: false,
-      },
-      materials: { required: [], submitted: [], missing: [], complete: false },
-      passed: false,
-      reasons: [],
-    };
-
-    const worker = this.db
-      .prepare("SELECT id, name, status FROM domestic_workers WHERE id = ?")
-      .get(worker_id);
-    if (!worker) {
-      result.reasons.push("人员不存在，无法申领");
-      return result;
-    }
-    result.qualification.worker_exists = true;
-    result.worker = {
-      id: worker.id,
-      name: worker.name,
-      status: worker.status,
-      status_label: worker.status === "active" ? "在册" : worker.status,
-    };
-    if (worker.status !== "active") {
-      result.reasons.push(
-        `人员状态为「${worker.status}」非在册，不符合申领条件`,
-      );
-    } else {
-      result.qualification.worker_active = true;
-    }
-
-    const policy = this.db
-      .prepare(
-        "SELECT id, policy_code, policy_name, category, status, eligibility, required_documents FROM welfare_policies WHERE id = ?",
-      )
-      .get(policy_id);
-    if (!policy) {
-      result.reasons.push("政策不存在");
-      return result;
-    }
-    result.policy = {
-      id: policy.id,
-      policy_code: policy.policy_code,
-      policy_name: policy.policy_name,
-      category: policy.category,
-      status: policy.status,
-      eligibility: policy.eligibility,
-      required_documents: policy.required_documents,
-    };
-    if (policy.status !== "active") {
-      result.reasons.push("政策未启用，不可申领");
-    }
-
-    const wp = this.db
-      .prepare(
-        "SELECT id, eligibility_status, register_date FROM worker_policies WHERE worker_id = ? AND policy_id = ?",
-      )
-      .get(worker_id, policy_id);
-    if (!wp) {
-      result.reasons.push(
-        "人员未登记该政策，不可直接申领（需先办理人员保障档案登记）",
-      );
-    } else {
-      result.worker_policy = {
-        id: wp.id,
-        eligibility_status: wp.eligibility_status,
-        eligibility_status_label:
-          ELIGIBILITY_STATUS_LABELS[wp.eligibility_status] ||
-          wp.eligibility_status,
-        register_date: wp.register_date,
-      };
-      result.qualification.registered = true;
-      if (wp.eligibility_status === ELIGIBILITY_STATUSES.ELIGIBLE) {
-        result.qualification.eligible = true;
-      } else {
-        result.reasons.push(
-          `人员资格状态为「${ELIGIBILITY_STATUS_LABELS[wp.eligibility_status] || wp.eligibility_status}」，不符合申领条件`,
-        );
-      }
-    }
-
-    result.qualification.passed =
-      result.qualification.worker_active &&
-      result.qualification.registered &&
-      result.qualification.eligible &&
-      policy.status === "active";
-
-    const materials = checkDocumentsComplete(
-      policy.required_documents,
-      submitted_documents,
-    );
-    result.materials = materials;
-    if (!materials.complete) {
-      result.reasons.push(
-        `申领材料不齐全，缺少：${materials.missing.join("、") || "必填材料"}`,
-      );
-    }
-
-    result.passed = result.qualification.passed && materials.complete;
-    return result;
   }
 
   getClaim(id) {
@@ -452,25 +375,26 @@ class WelfareDAO {
     const { status, reviewed_by, review_remark, approved_amount } = data;
     const claim = this.getClaim(claim_id);
     if (!claim) throw new Error("申领不存在");
-    if (
-      ![CLAIM_STATUSES.PENDING, CLAIM_STATUSES.REVIEWING].includes(claim.status)
-    ) {
-      throw new Error("当前状态不允许审核");
+
+    const inputCheck = validateClaimReviewInput({
+      status,
+      reviewed_by,
+      approved_amount,
+    });
+    if (!inputCheck.valid) {
+      throw new Error(inputCheck.reasons.join("；"));
     }
-    const validTransitions = {
-      [CLAIM_STATUSES.PENDING]: [
-        CLAIM_STATUSES.REVIEWING,
-        CLAIM_STATUSES.APPROVED,
-        CLAIM_STATUSES.REJECTED,
-      ],
-      [CLAIM_STATUSES.REVIEWING]: [
-        CLAIM_STATUSES.APPROVED,
-        CLAIM_STATUSES.REJECTED,
-      ],
-    };
-    if (!validTransitions[claim.status]?.includes(status)) {
-      throw new Error(`不允许从${claim.status}流转到${status}`);
+
+    const actionCheck = validateClaimAction(CLAIM_ACTION_TYPES.REVIEW, claim);
+    if (!actionCheck.allowed) {
+      throw new Error(actionCheck.reasons[0] || "当前状态不允许审核");
     }
+
+    const statusCheck = validateClaimStatusTransition(claim.status, status);
+    if (!statusCheck.allowed) {
+      throw new Error(statusCheck.reasons[0] || "审核状态流转不允许");
+    }
+
     this.db
       .prepare(
         `
@@ -492,9 +416,13 @@ class WelfareDAO {
   markClaimPaid(claim_id, payment_voucher, operator_id) {
     const claim = this.getClaim(claim_id);
     if (!claim) throw new Error("申领不存在");
-    if (claim.status !== CLAIM_STATUSES.APPROVED) {
-      throw new Error("仅已审核通过的申领可标记发放");
+
+    const actionCheck = validateClaimAction(CLAIM_ACTION_TYPES.PAY, claim);
+    if (!actionCheck.allowed) {
+      throw new Error(actionCheck.reasons[0] || "仅已审核通过的申领可标记发放");
     }
+    if (!operator_id) throw new Error("操作人ID必填");
+
     this.db
       .prepare(
         `
